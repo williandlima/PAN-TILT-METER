@@ -69,6 +69,7 @@ from data_source.base import (
     IAngleDataSource,
     ReadingCallback,
     build_vibration_readings,
+    vibration_error_message,
 )
 
 # Muitas placas ESP32 (incluindo a usada neste projeto, ESP32-DevKitC V4
@@ -132,6 +133,11 @@ VIBRATION_CURSOR_REG = 30  # índice inicial do próximo bloco a ler (escrita) �
 VIBRATION_BLOCK_START_REG = 31  # início do bloco de amostras de TILT (leitura)
 VIBRATION_BLOCK_SIZE = 32  # amostras por bloco de leitura
 VIBRATION_PAN_BLOCK_START_REG = 70  # início do bloco de amostras de PAN (taxa em graus/s * PAN_RATE_SCALE)
+# Firmware >= 1.7.0 (valem quando pronto): taxa REAL em mHz (uint32 em dois
+# registradores, parte alta primeiro), amostras repetidas, código do erro e
+# canais (bit 0 tilt, bit 1 pan, bit 2 giro do tilt); bloco do giro do tilt.
+VIBRATION_INFO_REG = 23  # 23-27
+VIBRATION_TILT_RATE_BLOCK_START_REG = 110
 PAN_RATE_SCALE = 100.0  # registrador = graus/s * 100 (int16, faixa +-327°/s)
 VIBRATION_STATUS_POLL_INTERVAL_S = 0.5
 
@@ -669,6 +675,14 @@ class ModbusAngleSource(IAngleDataSource):
                     raise IOError(str(result))
                 return result.registers
 
+            def read_info(client):
+                result = client.read_input_registers(address=VIBRATION_INFO_REG, count=5, device_id=self._slave_id)
+                if result.isError():
+                    if _is_slave_exception(result):
+                        raise _SlaveRejected()
+                    raise IOError(str(result))
+                return result.registers
+
             sample_count = 0
             while True:
                 if self._vibration_stop_event.is_set():
@@ -678,7 +692,12 @@ class ModbusAngleSource(IAngleDataSource):
                 if status == 2:
                     break
                 if status == 3:
-                    raise IOError("Firmware reportou erro durante a captura de vibração.")
+                    code = None
+                    try:
+                        code = self._transact(read_info)[3]
+                    except Exception:  # noqa: BLE001 - firmware < 1.7.0 não tem o código
+                        pass
+                    raise IOError(vibration_error_message(code))
                 if status == 0:
                     # Logo após o comando de início o status já é "capturando";
                     # "ocioso" aqui só acontece se o ESP32 reiniciou no meio.
@@ -688,7 +707,18 @@ class ModbusAngleSource(IAngleDataSource):
 
             on_progress(100.0)
             capture_finished_at = time.time()
-            t_start = capture_finished_at - sample_count / rate_hz
+            # Taxa REAL (firmware >= 1.7.0); firmware antigo não tem esses
+            # registradores e amostra na taxa pedida.
+            real_rate, repeated, channels, measured = float(rate_hz), 0, 0x03, False
+            try:
+                hi, lo, repeated, _err, channels = self._transact(read_info)
+                if (hi << 16 | lo) > 0:
+                    real_rate, measured = (hi << 16 | lo) / 1000.0, True
+            except _SlaveRejected:
+                pass
+            tilt_rate_supported = bool(channels & 0x04)
+            t_start = capture_finished_at - sample_count / real_rate
+            tilt_rates: list[float] = []
 
             angles: list[float] = []
             pan_rates: list[float] = []
@@ -732,7 +762,24 @@ class ModbusAngleSource(IAngleDataSource):
                         raise IOError("bloco de pan incompleto")
                     return pan_result.registers
 
+                def read_tilt_rate_block(client, index=index, block_size=block_size):
+                    cursor_result = client.write_register(
+                        address=VIBRATION_CURSOR_REG, value=index, device_id=self._slave_id
+                    )
+                    if cursor_result.isError():
+                        raise IOError(str(cursor_result))
+                    result = client.read_input_registers(
+                        address=VIBRATION_TILT_RATE_BLOCK_START_REG, count=block_size, device_id=self._slave_id
+                    )
+                    if result.isError() or len(result.registers) != block_size:
+                        raise IOError(str(result))
+                    return result.registers
+
                 angles.extend(_to_signed16(raw) / ANGLE_SCALE for raw in self._transact(read_block))
+                if tilt_rate_supported:
+                    tilt_rates.extend(
+                        _to_signed16(raw) / PAN_RATE_SCALE for raw in self._transact(read_tilt_rate_block)
+                    )
                 if pan_supported:
                     try:
                         pan_rates.extend(_to_signed16(raw) / PAN_RATE_SCALE for raw in self._transact(read_pan_block))
@@ -748,7 +795,14 @@ class ModbusAngleSource(IAngleDataSource):
 
             on_done(
                 build_vibration_readings(
-                    angles, pan_rates if pan_supported else None, rate_hz, t_start
+                    angles,
+                    pan_rates if pan_supported else None,
+                    real_rate,
+                    t_start,
+                    tilt_rates_dps=tilt_rates if tilt_rate_supported else None,
+                    requested_rate_hz=rate_hz,
+                    repeated_samples=repeated,
+                    rate_measured=measured,
                 ),
                 None,
             )

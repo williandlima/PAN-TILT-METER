@@ -56,6 +56,17 @@ object VibrationReadings {
     }
 
     /**
+     * Taxa REAL de uma captura, a partir dos instantes das amostras (montados
+     * por [build] com a taxa medida pelo firmware >= 1.7.0 — o relógio do
+     * sensor erra ~1% e o firmware arredonda o pedido para 1000/N amostras/s).
+     */
+    fun effectiveRateHz(readings: List<AngleReading>, fallback: Double): Double {
+        if (readings.size < 2) return fallback
+        val spanMs = readings.last().timestamp - readings.first().timestamp
+        return if (spanMs > 0) (readings.size - 1) * 1000.0 / spanMs else fallback
+    }
+
+    /**
      * Monta as amostras da captura. `panRatesDps` são velocidades angulares,
      * como o firmware as envia; passe `null` (ou um tamanho diferente do eixo
      * de tilt) quando o firmware conectado não fornecer o eixo de azimute —
@@ -64,18 +75,18 @@ object VibrationReadings {
     fun build(
         anglesDeg: DoubleArray,
         panRatesDps: DoubleArray?,
-        rateHz: Int,
+        rateHz: Double,
         startMillis: Long,
     ): List<AngleReading> {
         val panAngles = if (panRatesDps != null && panRatesDps.size == anglesDeg.size) {
-            panRatesToAngles(panRatesDps, rateHz.toDouble())
+            panRatesToAngles(panRatesDps, rateHz)
         } else {
             null
         }
         return anglesDeg.mapIndexed { i, angle ->
             AngleReading(
                 angleDeg = angle,
-                timestamp = startMillis + (i * 1000L) / rateHz,
+                timestamp = startMillis + Math.round(i * 1000.0 / rateHz),
                 panDeg = panAngles?.get(i),
                 panRateDps = if (panAngles != null) panRatesDps!![i] else null,
             )

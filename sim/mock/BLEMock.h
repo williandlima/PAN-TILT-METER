@@ -44,9 +44,13 @@ public:
     }
 };
 extern std::vector<BLEService *> g_services;
+// MTU negociado pelo app (23 = sem negociação). O teste ajusta.
+inline uint16_t g_peerMtu = 23;
 class BLEServer {
 public:
     void setCallbacks(BLEServerCallbacks *) {}
+    uint16_t getConnId() { return 0; }
+    uint16_t getPeerMTU(uint16_t) { return g_peerMtu; }
     BLEService *createService(const char *uuid) { return createService(BLEUUID(uuid)); }
     BLEService *createService(BLEUUID, uint32_t numHandles = 15, uint8_t = 0) { auto *s = new BLEService(numHandles); g_services.push_back(s); return s; }
 };

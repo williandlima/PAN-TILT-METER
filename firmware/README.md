@@ -1,6 +1,6 @@
 # Firmware — Inclinômetro ESP32
 
-**Versão atual: `1.6.34`** (`firmware/src/Config.h`, `FIRMWARE_VERSION`) —
+**Versão atual: `1.7.0`** (`firmware/src/Config.h`, `FIRMWARE_VERSION`) —
 exposta em runtime tanto por Modbus (input register `REG_FIRMWARE_VERSION`)
 quanto por BLE (characteristic `CHAR_FIRMWARE_VERSION_UUID`), como inteiro
 `major*10000 + minor*100 + patch` (`FIRMWARE_VERSION_CODE`; ex: `1.0.0` →
@@ -1446,6 +1446,72 @@ os apps encolhem o pedido automaticamente.
   parece valer o custo de banda — o valor que importa para o laudo é o
   extremo.
 
+## Modo Vibração a 1000 amostras/s, com giroscópio no tilt (v1.7.0)
+
+Só o Modo Vibração mudou: a leitura contínua de tilt e pan é a mesma da
+1.6.34 (as simulações de pan, tilt, regimes, vaivém, tranco e soak dão os
+mesmos resultados).
+
+**1. FIFO do MPU6050 (`Mpu6050::startFifo/readFifo`).** Até a 1.6.34 cada
+amostra era lida pelo loop na hora, em duas transações I2C (tilt e pan, ~1 ms
+uma da outra): teto de 500 amostras/s e espaçamento sujeito ao BLE/Modbus.
+Agora o chip amostra a 1 kHz pelo próprio relógio, enche a FIFO (12 bytes por
+amostra: acelerômetro + giro do MESMO instante) e o loop só esvazia o buffer
+(até ~85 amostras, 85 ms). Taxas menores guardam 1 a cada N amostras:
+1000, 500, 333, 250, 200, 167, 143, 125, 111, 100 ... 50 amostras/s — o
+pedido é arredondado para a mais próxima. Os registradores de dado continuam
+a 1 kHz (SMPLRT_DIV = 0, o padrão de fábrica), então a leitura contínua não
+percebe a captura.
+
+**2. Taxa REAL medida.** O relógio da FIFO é o oscilador interno do MPU6050,
+que erra ~1% — e o app calcula todas as frequências do espectro a partir da
+taxa. O firmware conta as amostras do chip entre o primeiro e o último
+esvaziamento da FIFO contra `micros()` (cristal do ESP32): erro de ~0,01%
+numa captura de 10 s. Vai para o app no status "pronto" (BLE, bytes 4-7, mHz)
+e nos registradores 23-24 (Modbus). Simulado com o relógio do chip 0,7%
+rápido: taxa medida 1006,999 Hz para 1007,000 reais.
+
+**3. Terceiro canal: giro do tilt.** Velocidade angular em torno do eixo do
+tilt (mesma projeção da fusão da leitura contínua, `AngleSensor::
+vibrationSample`), graus/s × 100: BLE `6e6e000e-...`, Modbus a partir do
+registrador 110. O acelerômetro não distingue inclinação de aceleração
+lateral: num mastro que balança, a ponta TRANSLADA além de girar, e a
+aceleração da translação aparece como inclinação — a 2 Hz, num mastro de
+10 m, maior que a rotação verdadeira; num tranco de motor, idem. O giro só vê
+rotação. O app junta os dois (acelerômetro abaixo de 0,3 Hz e no zero
+calibrado, giro acima) e mostra a diferença como "aceleração lateral".
+
+**4. Filtro do sensor (DLPF) com margem em toda a faixa:** 184 Hz a 1000
+amostras/s, 94 a 500, 44 a 200-333, 21 a 100-167, 10 a 50-91, 5 abaixo. Até
+a 1.6.34, 50 amostras/s usavam 21 Hz com Nyquist de 25 Hz: vibração entre 25
+e 50 Hz voltava rebatida como frequência falsa.
+
+**5. Memória e transferência.** 3 canais × `VIBRATION_MAX_SAMPLES` = 10000
+amostras (60 KB; 10 s a 1000/s, 20 s a 500/s). RAM estática estimada ~109 KB
+de 320 KB (era 73 KB). Pacotes BLE de até 100 amostras quando o MTU
+negociado permite (o Windows negocia 247 ou mais): uma captura de 1000/s cai
+de ~8500 pacotes para ~335. Sem negociação (Android), 8 amostras por pacote,
+como antes.
+
+**6. Erros explícitos** (status 3; byte 2 no BLE, registrador 26 no
+Modbus): 1 parâmetro inválido, 2 FIFO transbordou (amostras perdidas), 3
+sensor parou de mandar dados (reiniciou no meio), 4 leitura I2C truncada. Um
+quadro de lixo isolado na FIFO é trocado pela amostra anterior e contado
+(registrador 25 / bytes 8-9 do "pronto").
+
+**Compatibilidade:** app antigo com este firmware funciona, mas calcula as
+frequências com a taxa pedida — uma taxa que não seja 1000/N (ex.: 300) sai
+deslocada, e o desvio do relógio do chip (~1%) também. Atualize os apps junto
+(desktop 2.5.0, Android 2.5.0). App novo com firmware antigo: limita a 500
+amostras/s e 6000 amostras, sem giro no tilt.
+
+**Pendente em bancada:** (a) captura de 10 s a 1000/s via BLE no Windows sem
+erro 2 (FIFO transbordando = loop lento demais); (b) taxa real informada no
+relatório perto de 1000 (±1%); (c) com o PTU parado e o motor ligado, a
+"aceleração lateral" deve aparecer e o tilt fundido ficar menor que o "só
+acelerômetro"; (d) Modbus/USB a 1000/s (a transferência de 30 mil amostras a
+9600 baud leva ~2 min).
+
 ## Taxa de amostragem alta no Modo Vibração (v1.4.0)
 
 A captura passou a aceitar até `VIBRATION_MAX_RATE_HZ` = **500 amostras/s**
@@ -1702,9 +1768,9 @@ tela de configuração, em vez de truncar em silêncio.
   `BLE_VIBRATION_STATUS_NOTIFY_INTERVAL_MS`. Ainda não validado contra
   hardware real (só revisão de código) — atenção especial a isso ao testar
   o Modo Vibração via BLE.
-- Buffer de captura de vibração limitado a `VIBRATION_MAX_SAMPLES = 6000`
-  amostras (~12KB de RAM) — captura pedida além disso é truncada
-  silenciosamente (menos amostras que o solicitado, mas sem erro).
+- Buffer de captura de vibração limitado a `VIBRATION_MAX_SAMPLES` = 10000
+  amostras por canal desde a 1.7.0 (6000 antes) — captura pedida além disso
+  é truncada; os apps avisam na tela de configuração.
 - Calibração não é persistida entre reboots (offset fica só em RAM).
 - Framing Modbus RTU usa um timeout fixo simplificado (5ms de silêncio)
   para detectar fim de frame, em vez do cálculo exato de 3.5 caracteres

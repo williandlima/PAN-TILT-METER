@@ -24,7 +24,7 @@
 #                      com o pymodbus de verdade; placa reinicia a cada
 #                      abertura da porta, reset no meio, linha com ruído
 #                      (~1,5 min; SKIP_MODBUS=1 pula)
-#   e2e_vibration   -> characteristics BLE registrados + Modo Vibração 500 Hz/10 s
+#   e2e_vibration   -> characteristics BLE registrados + Modo Vibração 1000 Hz/10 s
 #                      ponta a ponta, com 0%, 5% e 30% de pacotes perdidos
 #   exibicao_test   -> resolução da tela (0,25°/0,1° por eixo): regra de
 #                      arredondamento/histerese e a janela REAL do app

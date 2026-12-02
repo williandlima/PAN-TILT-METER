@@ -46,6 +46,16 @@ class AngleReading:
     # estatísticas no tempo precisam do ângulo. Ver `limits.vibration_stats`.
     pan_rate_dps: float | None = None
 
+    # Só em capturas do Modo Vibração com firmware >= 1.7.0: a velocidade
+    # angular em torno do eixo do TILT (giroscópio) e o ângulo de tilt só
+    # pelo acelerômetro. Com os dois, `angle_deg` passa a ser a FUSÃO: o
+    # acelerômetro dá a parte lenta (e o zero calibrado), o giro a parte
+    # rápida — o acelerômetro sozinho confunde aceleração lateral (translação
+    # do mastro, tranco do motor) com inclinação. Ver
+    # `limits.vibration_stats.fuse_tilt`.
+    tilt_rate_dps: float | None = None
+    tilt_accel_deg: float | None = None
+
     # Extremos medidos pelo próprio firmware desde a última calibração/reset,
     # a partir da v1.5.0. Ficam `None` com firmware mais antigo, e aí o app
     # calcula os extremos por conta própria a partir das leituras (ver
@@ -63,39 +73,87 @@ class AngleReading:
     pan_max_deg: float | None = None
 
 
+class VibrationReadings(list):
+    """Lista das amostras de uma captura do Modo Vibração, com os dados da
+    captura que não cabem em cada amostra. É uma `list` comum para todo o
+    resto do app (relatório, histórico, CSV)."""
+
+    rate_hz: float = 0.0              # taxa REAL (medida pelo firmware >= 1.7.0)
+    requested_rate_hz: float = 0.0    # o que foi pedido no diálogo
+    repeated_samples: int = 0         # quadros de lixo substituídos pelo anterior
+    firmware_rate_measured: bool = False
+
+
+# Motivo do erro da captura (firmware >= 1.7.0: VibrationCapture::Error).
+VIBRATION_ERROR_MESSAGES = {
+    1: "parâmetros inválidos (duração ou taxa zero).",
+    2: "o ESP32 não conseguiu esvaziar a memória do sensor a tempo e perdeu amostras. Repita a captura.",
+    3: "o sensor parou de enviar dados (reiniciou ou não responde). Verifique a ligação e repita.",
+    4: "falha de comunicação com o sensor no meio da captura. Repita a captura.",
+}
+
+
+def vibration_error_message(code: int | None) -> str:
+    base = "Firmware reportou erro durante a captura de vibração"
+    detail = VIBRATION_ERROR_MESSAGES.get(code or 0)
+    return f"{base}: {detail}" if detail else f"{base}."
+
+
 def build_vibration_readings(
     angles_deg: list[float],
     pan_rates_dps: list[float] | None,
     rate_hz: float,
     t_start: float,
-) -> list[AngleReading]:
+    tilt_rates_dps: list[float] | None = None,
+    requested_rate_hz: float | None = None,
+    repeated_samples: int = 0,
+    rate_measured: bool = False,
+) -> VibrationReadings:
     """Monta as amostras de uma captura de vibração a partir das séries
     brutas de cada eixo, usada pelas três fontes de dados.
+
+    `rate_hz` é a taxa REAL da captura: com firmware >= 1.7.0 ela vem medida
+    do próprio ESP32 (o relógio do sensor erra ~1%), e é dela que saem os
+    instantes das amostras — e, portanto, todas as frequências do espectro.
 
     `pan_rates_dps` são **velocidades angulares** (graus/s), como o firmware
     as envia, e são convertidas aqui para variação angular — ver
     `limits.vibration_stats.pan_rates_to_angles`. Passe `None` (ou uma lista
     de tamanho diferente do eixo de tilt) quando o firmware conectado não
     fornecer o eixo de azimute: as amostras saem com `pan_deg` nulo.
+
+    `tilt_rates_dps` (firmware >= 1.7.0): velocidade angular do giro em torno
+    do eixo do tilt. Com ela, `angle_deg` vira a fusão giro + acelerômetro
+    (`fuse_tilt`) e o ângulo só do acelerômetro fica em `tilt_accel_deg`.
     """
     # Import local para `data_source` não depender de numpy quando só as
     # leituras contínuas forem usadas, e para não amarrar a ordem de import
     # entre os pacotes `data_source` e `limits`.
-    from limits.vibration_stats import pan_rates_to_angles
+    from limits.vibration_stats import fuse_tilt, pan_rates_to_angles
 
+    n = len(angles_deg)
     pan_angles: list[float] | None = None
-    if pan_rates_dps is not None and len(pan_rates_dps) == len(angles_deg):
+    if pan_rates_dps is not None and len(pan_rates_dps) == n:
         pan_angles = pan_rates_to_angles(pan_rates_dps, rate_hz)
+    has_gyro_tilt = tilt_rates_dps is not None and len(tilt_rates_dps) == n and n > 1
+    tilt = fuse_tilt(angles_deg, tilt_rates_dps, rate_hz) if has_gyro_tilt else list(angles_deg)
 
-    return [
+    out = VibrationReadings(
         AngleReading(
-            angle_deg=angle,
+            angle_deg=tilt[i],
             timestamp=t_start + i / rate_hz,
             pan_deg=pan_angles[i] if pan_angles is not None else None,
             pan_rate_dps=pan_rates_dps[i] if pan_angles is not None else None,
+            tilt_rate_dps=tilt_rates_dps[i] if has_gyro_tilt else None,
+            tilt_accel_deg=angles_deg[i] if has_gyro_tilt else None,
         )
-        for i, angle in enumerate(angles_deg)
-    ]
+        for i in range(n)
+    )
+    out.rate_hz = float(rate_hz)
+    out.requested_rate_hz = float(requested_rate_hz if requested_rate_hz is not None else rate_hz)
+    out.repeated_samples = int(repeated_samples)
+    out.firmware_rate_measured = bool(rate_measured)
+    return out
 
 
 # Firmware mais antigo que isto funciona, mas sem correções importantes

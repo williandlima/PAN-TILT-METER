@@ -374,8 +374,8 @@ private fun VibrationConfigDialog(
     onConfirm: (durationS: Int, rateHz: Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var durationText by remember { mutableStateOf("30") }
-    var rateText by remember { mutableStateOf("50") }
+    var durationText by remember { mutableStateOf("20") }
+    var rateText by remember { mutableStateOf("500") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -397,14 +397,19 @@ private fun VibrationConfigDialog(
                 OutlinedTextField(
                     value = rateText,
                     onValueChange = { rateText = it.filter(Char::isDigit) },
-                    label = { Text("Taxa de amostragem (Hz)") },
+                    label = { Text("Taxa de amostragem (Hz, até 1000)") },
+                )
+                Text(
+                    "Firmware 1.7.0+: 1000, 500, 250, 200, 100 ou 50 Hz saem exatas; " +
+                        "o máximo é 10000 amostras (10 s a 1000 Hz, 20 s a 500 Hz).",
+                    style = MaterialTheme.typography.bodySmall,
                 )
             }
         },
         confirmButton = {
             TextButton(onClick = {
                 val durationS = durationText.toIntOrNull()?.coerceIn(5, 600) ?: 30
-                val rateHz = rateText.toIntOrNull()?.coerceIn(1, 200) ?: 50
+                val rateHz = rateText.toIntOrNull()?.coerceIn(1, 1000) ?: 500
                 onConfirm(durationS, rateHz)
             }) {
                 Text("Iniciar")

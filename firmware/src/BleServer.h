@@ -36,7 +36,11 @@ public:
     // o app usa isto quando detecta um buraco na série recebida, já que
     // notificação BLE não tem confirmação e um pacote pode sumir em
     // silêncio se a fila do rádio encher.
-    void handleVibrationResendWrite(uint16_t startIndex, bool pan);
+    // Canal: CHANNEL_TILT, CHANNEL_PAN ou CHANNEL_TILT_RATE (1.7.0).
+    static constexpr uint8_t CHANNEL_TILT = 0;
+    static constexpr uint8_t CHANNEL_PAN = 1;
+    static constexpr uint8_t CHANNEL_TILT_RATE = 2;
+    void handleVibrationResendWrite(uint16_t startIndex, uint8_t channel);
 
 private:
     AngleSensor &_sensor;
@@ -47,6 +51,7 @@ private:
     VibrationCapture::Status _lastReportedVibrationStatus = VibrationCapture::Status::Idle;
     uint16_t _vibrationDataCursor = 0;
     uint16_t _vibrationPanDataCursor = 0;
+    uint16_t _vibrationTiltRateDataCursor = 0;
     uint32_t _lastVibrationStatusNotifyMs = 0;
     uint32_t _lastVibrationChunkMs = 0;
     // Pedidos de retransmissão: escritos pela task do BLE e consumidos pelo
@@ -58,6 +63,7 @@ private:
     static constexpr uint32_t NO_RESEND = UINT32_MAX;
     std::atomic<uint32_t> _resendTiltFrom{NO_RESEND};
     std::atomic<uint32_t> _resendPanFrom{NO_RESEND};
+    std::atomic<uint32_t> _resendTiltRateFrom{NO_RESEND};
     void consumeResend(std::atomic<uint32_t> &request, uint16_t &cursor);
 
     // Idem para calibrar/resetar picos: sem isso, handleCalibrateWrite()/
@@ -76,8 +82,8 @@ private:
     bool _hasSentPeaks = false;
 
     // Envia um pacote de amostras a partir de `cursor` (que é avançado) na
-    // characteristic indicada. `pan` escolhe de qual dos dois buffers ler.
-    void sendVibrationChunk(BLECharacteristic *characteristic, uint16_t &cursor, uint16_t total, bool pan);
+    // characteristic indicada. `channel` escolhe de qual dos três buffers ler.
+    void sendVibrationChunk(BLECharacteristic *characteristic, uint16_t &cursor, uint16_t total, uint8_t channel);
 
     // Notifica tilt e pan na mesma cadência (BLE_NOTIFY_INTERVAL_MS), em
     // characteristics separadas — ver CHAR_PAN_UUID em Config.h.

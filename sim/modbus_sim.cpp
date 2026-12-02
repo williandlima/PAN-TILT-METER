@@ -59,26 +59,33 @@ static double tNow() { return g_now_us / 1e6; }
 // TILT_SCALE_CORRECTION_NEG/_POS em Config.h): o sensor "vê" um ângulo menor
 // que o real 10°+0,5°; a correção do firmware restaura o valor verdadeiro.
 // O ângulo bruto tem o sinal de TILT_DIRECTION_SIGN; o lado (NEG/POS) segue ele.
-static double tiltRad() {
+static double tiltRadAt(double t) {
     // Ângulo bruto do sensor: sentido conforme a montagem (TILT_DIRECTION_SIGN).
-    double rawDeg = TILT_DIRECTION_SIGN * (10.0 + 0.5 * sin(2 * M_PI * 3.0 * tNow()));
+    double rawDeg = TILT_DIRECTION_SIGN * (10.0 + 0.5 * sin(2 * M_PI * 3.0 * t));
     return (rawDeg / (rawDeg >= 0 ? TILT_SCALE_CORRECTION_POS : TILT_SCALE_CORRECTION_NEG)) * M_PI / 180;
+}
+static void mockMotionAt(double tS, float m[6]) {
+    const double t = tiltRadAt(tS);
+    m[0] = 0; m[1] = sin(t); m[2] = cos(t);
+    // PAN_SENSOR_SCALE: sensibilidade do giroscópio ~3% abaixo do nominal
+    // (ver PAN_SCALE_CORRECTION em Config.h, calibrado em bancada na 1.6.9).
+    const double userRate = sin(2 * M_PI * 4.5 * tS);  // sinal do giro do usuário
+    const double PAN_SENSOR_SCALE = 1.0 / (PAN_SCALE_CORRECTION * (1.0 + (userRate >= 0 ? PAN_SCALE_ASYM : -PAN_SCALE_ASYM)));
+    const double w = PAN_DIRECTION_SIGN * 2.0 * PAN_SENSOR_SCALE * sin(2 * M_PI * 4.5 * tS);
+    const double tiltRate = TILT_DIRECTION_SIGN * 0.5 * 2 * M_PI * 3.0 * cos(2 * M_PI * 3.0 * tS);
+    m[3] = tiltRate + nz(rng); m[4] = w * sin(t) + 3.0 + nz(rng); m[5] = w * cos(t) - 2.0 + nz(rng);
 }
 bool Mpu6050::begin() { return true; }
 void Mpu6050::maintain() {}
 bool Mpu6050::readAccelG(float &ax, float &ay, float &az) {
-    double t = tiltRad(); ax = 0; ay = sin(t); az = cos(t); return true;
+    float m[6]; mockMotionAt(tNow(), m); ax = m[0]; ay = m[1]; az = m[2]; return true;
 }
 bool Mpu6050::readMotion(float &ax, float &ay, float &az, float &gx, float &gy, float &gz) {
-    readAccelG(ax, ay, az);
-    // PAN_SENSOR_SCALE: sensibilidade do giroscópio ~3% abaixo do nominal
-    // (ver PAN_SCALE_CORRECTION em Config.h, calibrado em bancada na 1.6.9).
-    const double userRate = sin(2 * M_PI * 4.5 * tNow());  // sinal do giro do usuário
-    const double PAN_SENSOR_SCALE = 1.0 / (PAN_SCALE_CORRECTION * (1.0 + (userRate >= 0 ? PAN_SCALE_ASYM : -PAN_SCALE_ASYM)));
-    double t = tiltRad(), w = PAN_DIRECTION_SIGN * 2.0 * PAN_SENSOR_SCALE * sin(2 * M_PI * 4.5 * tNow());
-    gx = nz(rng); gy = w * sin(t) + 3.0 + nz(rng); gz = w * cos(t) - 2.0 + nz(rng);
+    float m[6]; mockMotionAt(tNow(), m);
+    ax = m[0]; ay = m[1]; az = m[2]; gx = m[3]; gy = m[4]; gz = m[5];
     return true;
 }
+#include "FifoMock.h"
 bool Mpu6050::setDlpfForSampleRate(uint16_t) { return true; }
 bool Mpu6050::restoreDefaultDlpf() { return true; }
 bool Mpu6050::writeRegister(uint8_t, uint8_t) { return true; }

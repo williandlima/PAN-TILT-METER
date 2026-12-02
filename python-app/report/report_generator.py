@@ -437,7 +437,16 @@ def _build_vibration_time_chart_image(readings: list["AngleReading"], axis: str 
     xs = [r.timestamp - t0 for r in readings]
     ys = [_axis_value(r, axis) for r in readings]
     color = "#9467bd" if axis == PAN_AXIS else "#1f77b4"
-    ax.plot(xs, ys, color=color, linewidth=0.8)
+    # Tilt com giro (firmware >= 1.7.0): o ângulo só do acelerômetro, em
+    # cinza por trás, mostra o que o método antigo leria (inclui a aceleração
+    # lateral, que não é inclinação).
+    if axis != PAN_AXIS and all(getattr(r, "tilt_accel_deg", None) is not None for r in readings):
+        ax.plot(xs, [r.tilt_accel_deg for r in readings], color="#bbbbbb", linewidth=0.6,
+                label="só acelerômetro (inclui aceleração lateral)")
+        ax.plot(xs, ys, color=color, linewidth=0.8, label="giroscópio + acelerômetro (usado na análise)")
+        ax.legend(loc="upper right", fontsize=8)
+    else:
+        ax.plot(xs, ys, color=color, linewidth=0.8)
     ax.set_xlabel("Tempo (s)")
     ax.set_ylabel("Variação angular em relação à calibração (°)")
     _apply_reference_grid(ax)
@@ -454,20 +463,32 @@ def _build_vibration_spectrum_chart_image(
     freqs: "np.ndarray", magnitudes: "np.ndarray", stats: "VibrationStats", axis: str = TILT_AXIS
 ) -> Image:
     fig, ax = plt.subplots(figsize=(16, 6))
-    ax.plot(freqs, magnitudes, color="#8c564b" if axis == PAN_AXIS else "#d62728", linewidth=1)
-    ax.set_xlabel("Frequência (Hz)")
+    nyquist = float(freqs[-1]) if len(freqs) else 0.0
+    # Acima de ~100 Hz de faixa a escala de frequência vira logarítmica: em
+    # escala linear até 500 Hz, o balanço de 1-5 Hz ficava espremido na
+    # primeira fração de milímetro do gráfico.
+    log_x = nyquist > 100 and len(freqs) > 2
+    if log_x:
+        ax.semilogx(freqs[1:], magnitudes[1:], color="#8c564b" if axis == PAN_AXIS else "#d62728", linewidth=1)
+        ax.set_xlim(max(float(freqs[1]), 0.05), nyquist)
+        ax.grid(True, which="both", linestyle=":", linewidth=0.5, alpha=0.4)
+        ax.tick_params(axis="both", which="major", labelsize=8)
+    else:
+        ax.plot(freqs, magnitudes, color="#8c564b" if axis == PAN_AXIS else "#d62728", linewidth=1)
+        _apply_reference_grid(ax)
+    ax.set_xlabel("Frequência (Hz)" + (" — escala logarítmica" if log_x else ""))
     ax.set_ylabel("Amplitude (°)")
-    _apply_reference_grid(ax)
-    if stats.dominant_freq_hz is not None:
-        ax.axvline(stats.dominant_freq_hz, color="#2ca02c", linestyle="--", linewidth=1.2, alpha=0.8)
+    for rank, peak in enumerate(stats.peaks):
+        color = "#2ca02c" if rank == 0 else "#ff7f0e"
+        ax.axvline(peak.freq_hz, color=color, linestyle="--", linewidth=1.2 if rank == 0 else 0.9, alpha=0.8)
         ax.annotate(
-            f"{stats.dominant_freq_hz:.2f} Hz\n{stats.dominant_amplitude_deg:.3f}°",
-            xy=(stats.dominant_freq_hz, stats.dominant_amplitude_deg),
-            xytext=(8, 8),
+            f"{peak.freq_hz:.2f} Hz\n{peak.amplitude_deg:.3f}°",
+            xy=(peak.freq_hz, peak.amplitude_deg),
+            xytext=(8, 8 - 14 * rank),
             textcoords="offset points",
-            color="#2ca02c",
+            color=color,
             fontsize=9,
-            fontweight="bold",
+            fontweight="bold" if rank == 0 else "normal",
         )
     fig.tight_layout()
 
@@ -479,22 +500,30 @@ def _build_vibration_spectrum_chart_image(
 
 
 def _vibration_summary_rows(stats: "VibrationStats") -> list[list[str]]:
-    return [
+    rows = []
+    if stats.method:
+        rows.append(["Método", stats.method])
+    rows += [
         ["Média", f"{stats.mean_deg:.3f}°"],
         ["Desvio padrão", f"{stats.std_dev_deg:.3f}°"],
         ["RMS", f"{stats.rms_deg:.3f}°"],
         ["Pico a pico", f"{stats.peak_to_peak_deg:.3f}°"],
         ["Mínimo / Máximo", f"{stats.min_deg:.3f}° / {stats.max_deg:.3f}°"],
-        [
-            "Frequência dominante",
-            (
-                f"{stats.dominant_freq_hz:.2f} Hz  "
-                f"(amplitude {stats.dominant_amplitude_deg:.3f}°, SNR {stats.dominant_snr_db:.1f} dB)"
-                if stats.dominant_freq_hz is not None
-                else "nenhum pico confiável identificado (sinal compatível com ruído)"
-            ),
-        ],
     ]
+    if stats.rate_rms_dps is not None:
+        rows.append(["Velocidade angular RMS", f"{stats.rate_rms_dps:.3f} °/s"])
+    if stats.peaks:
+        for rank, p in enumerate(stats.peaks):
+            label = "Frequência dominante" if rank == 0 else f"Pico {rank + 1}"
+            rows.append([label, f"{p.freq_hz:.2f} Hz  (amplitude {p.amplitude_deg:.3f}°, SNR {p.snr_db:.1f} dB)"])
+    else:
+        rows.append(["Frequência dominante", "nenhum pico confiável identificado (sinal compatível com ruído)"])
+    for lo, hi, rms in stats.bands:
+        label = f"RMS {lo:.0f}–{hi:.0f} Hz" if lo > 0 else f"RMS abaixo de {hi:.0f} Hz"
+        rows.append([label, f"{rms:.4f}°"])
+    if stats.lateral_accel_rms_mg is not None:
+        rows.append(["Aceleração lateral (acel. − giro)", f"{stats.lateral_accel_rms_mg:.1f} mg RMS"])
+    return rows
 
 
 def _vibration_table(rows: list[list[str]]) -> Table:
@@ -531,20 +560,38 @@ def _append_vibration_axis_section(
     )
 
 
+_VIBRATION_NOTES = (
+    "Como ler: a amplitude de cada pico é a da oscilação naquela frequência (meia excursão, em graus). "
+    "O RMS por faixa divide a variação total por frequência — a soma dos quadrados das faixas é o "
+    "quadrado do desvio padrão. No tilt com giroscópio (firmware 1.7.0 ou mais novo), a parte lenta "
+    "vem do acelerômetro e a rápida do giroscópio: o acelerômetro sozinho confunde aceleração lateral "
+    "(translação do mastro, tranco de motor) com inclinação, e essa diferença aparece como "
+    "\"aceleração lateral\"."
+)
+
+
 def generate_vibration_report(
     path: str,
     capture_info: "VibrationCaptureInfo | None",
     readings: list["AngleReading"],
     tilt: "AxisAnalysis",
     pan: "AxisAnalysis | None" = None,
+    rate_hz: float | None = None,
+    requested_rate_hz: float | None = None,
+    repeated_samples: int = 0,
+    rate_measured: bool = False,
+    firmware_version: str | None = None,
 ) -> None:
     """Relatório de uma captura de vibração (Modo Vibração): resumo
-    estatístico, gráfico da variação angular no tempo e espectro de
-    frequência (FFT) para cada eixo, para identificar eventual frequência de
-    ressonância dominante (ex: balanço de mastro sob vento).
+    estatístico, gráfico da variação angular no tempo, espectro de
+    frequência (FFT), picos e RMS por faixa para cada eixo, para identificar
+    frequências de ressonância (ex: balanço de mastro sob vento) e vibração
+    de máquina.
 
     `pan` é `None` quando a captura veio de um firmware anterior à v1.3.0,
     que não amostra o eixo de azimute."""
+    from limits.vibration_stats import dlpf_bandwidth_hz
+
     styles = getSampleStyleSheet()
     doc = SimpleDocTemplate(path, pagesize=A4, title="Relatório de Captura de Vibração")
     story = []
@@ -555,21 +602,36 @@ def generate_vibration_report(
     mode_label = _MODE_LABELS.get(capture_info.mode, capture_info.mode) if capture_info else "-"
     started = _fmt_dt(capture_info.started_at) if capture_info else "-"
     duration_cfg = f"{capture_info.duration_s:.0f} s" if capture_info else "-"
-    rate_cfg = f"{capture_info.rate_hz:.0f} Hz" if capture_info else "-"
+    if rate_hz is None:
+        rate_hz = capture_info.rate_hz if capture_info else 0.0
+    n = tilt.stats.n_samples
+    rate_txt = f"{rate_hz:.3f} amostras/s" + (" (medida no ESP32)" if rate_measured else "")
+    if requested_rate_hz:
+        rate_txt += f"; pedida {requested_rate_hz:.0f}"
+    dlpf = dlpf_bandwidth_hz(rate_hz) if rate_hz else 0.0
 
-    story.append(
-        _vibration_table(
-            [
-                ["Modo", mode_label],
-                ["Início", started],
-                ["Duração configurada", duration_cfg],
-                ["Taxa de amostragem configurada", rate_cfg],
-                ["Amostras capturadas", str(tilt.stats.n_samples)],
-                ["Duração efetiva", f"{tilt.stats.duration_s:.2f} s"],
-            ]
-        )
-    )
-    story.append(Spacer(1, 0.8 * cm))
+    rows = [
+        ["Modo", mode_label],
+        ["Início", started],
+        ["Duração configurada", duration_cfg],
+        ["Taxa de amostragem", rate_txt],
+        ["Amostras capturadas", str(n)],
+        ["Duração efetiva", f"{tilt.stats.duration_s:.2f} s"],
+    ]
+    if rate_hz and n:
+        rows += [
+            ["Resolução de frequência", f"{rate_hz / n:.3f} Hz"],
+            ["Faixa útil", f"até {min(rate_hz / 2.0, dlpf):.0f} Hz (Nyquist {rate_hz / 2.0:.0f} Hz, "
+                           f"filtro do sensor {dlpf:.0f} Hz)"],
+        ]
+    if repeated_samples:
+        rows.append(["Amostras inválidas repetidas", str(repeated_samples)])
+    if firmware_version:
+        rows.append(["Firmware", firmware_version])
+    story.append(_vibration_table(rows))
+    story.append(Spacer(1, 0.3 * cm))
+    story.append(Paragraph(_VIBRATION_NOTES, styles["Normal"]))
+    story.append(Spacer(1, 0.6 * cm))
 
     _append_vibration_axis_section(story, styles, "Inclinação (tilt)", readings, tilt)
 

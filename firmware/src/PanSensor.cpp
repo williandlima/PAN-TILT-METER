@@ -40,6 +40,19 @@ float PanSensor::readInstantRateDps() {
     return _lastRateDps;
 }
 
+float PanSensor::vibrationRateDps(float ax, float ay, float az, float gx, float gy, float gz) const {
+    // Mesma vertical de sampleMotion() e mesma conta de readInstantRateDps().
+    ay = (ay - TILT_ACCEL_OFFSET_Y_G) / TILT_ACCEL_GAIN_Y;
+    az = az - TILT_ACCEL_OFFSET_Z_G;
+    const float n = sqrtf(ax * ax + ay * ay + az * az);
+    if (n < 1e-3f) {
+        return 0.0f;
+    }
+    const Vec3 up{ax / n, ay / n, az / n};
+    const float rate = panRateDps(Vec3{gx, gy, gz}, up);
+    return rate * panScale(up, rate);
+}
+
 namespace {
 // Mediana de n <= 5 valores (média dos dois centrais se n for par).
 float medianOf(const float *v, int n) {

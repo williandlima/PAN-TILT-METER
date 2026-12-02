@@ -279,6 +279,39 @@ float AngleSensor::readRelativeAngleDeg() {
     return TILT_DIRECTION_SIGN * (correctedAbsDeg(rawDeg) - _offsetDeg);
 }
 
+void AngleSensor::vibrationSample(float ax, float ay, float az, float gx, float gy, float gz,
+                                  float &angleDeg, float &rateDps, bool &rateOk) const {
+    const float cy = (ay - TILT_ACCEL_OFFSET_Y_G) / TILT_ACCEL_GAIN_Y;
+    const float cz = az - TILT_ACCEL_OFFSET_Z_G;
+    const float rawDeg = atan2f(cy, cz) * 180.0f / static_cast<float>(M_PI);
+    angleDeg = TILT_DIRECTION_SIGN * (correctedAbsDeg(rawDeg) - _offsetDeg);
+
+    // Bias do giro: o da fusão, se já armou; senão o do PanSensor (mesmo
+    // provisório). Na vibração ele só desloca a média da taxa, que os apps
+    // removem de qualquer forma — o que importa é a oscilação.
+    Vec3 bias{0.0f, 0.0f, 0.0f};
+    if (_gyroBiasValid) {
+        bias = _gyroBias;
+    } else if (_pan != nullptr) {
+        _pan->gyroBias(bias);
+    }
+    // Mesma projeção de readFusionSample, com a vertical desta amostra.
+    const float norm = sqrtf(ax * ax + cy * cy + cz * cz);
+    rateDps = 0.0f;
+    rateOk = false;
+    if (norm < 1e-3f) {
+        return;
+    }
+    const float ux = ax / norm, uy = cy / norm, uz = cz / norm;
+    const float den = uy * uy + uz * uz;
+    if (den < 0.05f) {
+        return;
+    }
+    const float wx = gx - bias.x, wy = gy - bias.y, wz = gz - bias.z;
+    rateDps = TILT_DIRECTION_SIGN * (wx - ux * (uz * wz + uy * wy) / den);
+    rateOk = true;
+}
+
 float AngleSensor::toReported(float rawDeg) const {
     float angle = TILT_DIRECTION_SIGN * (correctedAbsDeg(rawDeg) - _offsetDeg);
     if (angle < ANGLE_MIN_DEG) angle = ANGLE_MIN_DEG;

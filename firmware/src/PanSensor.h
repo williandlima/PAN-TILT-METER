@@ -283,6 +283,10 @@ public:
     // cancelamento, e ainda deixa o bias residual concentrado em 0 Hz, onde
     // a análise espectral já o descarta por construção.
     float readInstantRateDps();
+    // Modo Vibração 1.7.0: a mesma conta de readInstantRateDps(), sobre uma
+    // amostra crua da FIFO do MPU6050 (acelerômetro em g, giro em graus/s).
+    // const: não faz I2C nem mexe no estado do integrador.
+    float vibrationRateDps(float ax, float ay, float az, float gx, float gy, float gz) const;
 
     // Estado interno para diagnóstico em campo (characteristic
     // CHAR_PAN_DIAGNOSTICS_UUID, lida por python-app/tools/diagnostico_pan.py).

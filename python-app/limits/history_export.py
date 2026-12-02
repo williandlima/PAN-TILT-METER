@@ -56,10 +56,12 @@ def export_vibration_csv(path: str, readings: list["AngleReading"], rate_hz: flo
     """Grava as amostras de uma captura do Modo Vibração e devolve quantas.
 
     Uma linha por amostra, com as GRANDEZAS CRUAS que o firmware enviou: o
-    ângulo de tilt (acelerômetro, sem filtro de movimento) e a velocidade
-    angular do pan (°/s), além da integral pura dela (sem remover tendência). A taxa crua é a que
-    interessa para diagnóstico (trancos, vibração do motor): o ângulo
-    integrado esconde se um degrau é oscilação ou giro de verdade.
+    ângulo de tilt pelo acelerômetro, a velocidade angular do giro no tilt
+    (firmware >= 1.7.0) e no pan (°/s), além do tilt usado na análise (a
+    fusão giro + acelerômetro, quando há giro) e da integral pura da taxa do
+    pan (sem remover tendência). A taxa crua é a que interessa para
+    diagnóstico (trancos, vibração do motor): o ângulo integrado esconde se
+    um degrau é oscilação ou giro de verdade.
     """
     t0 = readings[0].timestamp if readings else 0.0
     # Integral PURA da taxa (trapézio), sem tirar a tendência: o pan_deg das
@@ -76,14 +78,25 @@ def export_vibration_csv(path: str, readings: list["AngleReading"], rate_hz: flo
             acc += 0.5 * (prev + r.pan_rate_dps) / rate_hz
         prev = r.pan_rate_dps
         integ.append(acc)
+    gyro_tilt = bool(readings) and all(getattr(r, "tilt_rate_dps", None) is not None for r in readings)
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         f.write("# Inclinometro - captura do Modo Vibracao\n")
-        f.write(f"# taxa: {_num(rate_hz, 1)} Hz; amostras: {len(readings)}\n")
+        f.write(f"# taxa: {_num(rate_hz, 3)} Hz; amostras: {len(readings)}\n")
+        if gyro_tilt:
+            f.write("# tilt_graus = fusao giroscopio + acelerometro (usada na analise); "
+                    "tilt_acel_graus = so acelerometro\n")
         if info:
             f.write(f"# {info}\n")
         w = csv.writer(f, delimiter=";")
-        w.writerow(["amostra", "t_s", "tilt_graus", "pan_taxa_graus_s", "pan_integrado_graus"])
+        header = ["amostra", "t_s", "tilt_graus"]
+        if gyro_tilt:
+            header += ["tilt_acel_graus", "tilt_giro_graus_s"]
+        header += ["pan_taxa_graus_s", "pan_integrado_graus"]
+        w.writerow(header)
         for i, r in enumerate(readings):
-            w.writerow([i, _num(r.timestamp - t0, 4), _num(r.angle_deg, 2), _num(r.pan_rate_dps, 2),
-                        _num(integ[i], 4)])
+            row = [i, _num(r.timestamp - t0, 5), _num(r.angle_deg, 4 if gyro_tilt else 2)]
+            if gyro_tilt:
+                row += [_num(r.tilt_accel_deg, 2), _num(r.tilt_rate_dps, 2)]
+            row += [_num(r.pan_rate_dps, 2), _num(integ[i], 4)]
+            w.writerow(row)
     return len(readings)

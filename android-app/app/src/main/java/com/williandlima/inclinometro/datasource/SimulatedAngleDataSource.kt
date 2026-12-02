@@ -156,6 +156,6 @@ class SimulatedAngleDataSource(
             onProgress(((i + 1) * 100) / totalSamples)
             delay(intervalMs)
         }
-        return VibrationReadings.build(angles, panRates, rateHz, t0)
+        return VibrationReadings.build(angles, panRates, rateHz.toDouble(), t0)
     }
 }

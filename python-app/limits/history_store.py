@@ -74,7 +74,9 @@ CREATE TABLE IF NOT EXISTS vibration_samples (
     timestamp REAL NOT NULL,
     angle_deg REAL NOT NULL,
     pan_deg REAL,
-    pan_rate_dps REAL
+    pan_rate_dps REAL,
+    tilt_rate_dps REAL,
+    tilt_accel_deg REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_readings_session ON readings(session_id);
@@ -129,6 +131,9 @@ _MIGRATIONS = [
         "pan_rate_dps",
         "ALTER TABLE vibration_samples ADD COLUMN pan_rate_dps REAL",
     ),
+    # 2.5.0 (firmware 1.7.0): giro do tilt e o ângulo só do acelerômetro.
+    ("vibration_samples", "tilt_rate_dps", "ALTER TABLE vibration_samples ADD COLUMN tilt_rate_dps REAL"),
+    ("vibration_samples", "tilt_accel_deg", "ALTER TABLE vibration_samples ADD COLUMN tilt_accel_deg REAL"),
 ]
 
 
@@ -335,9 +340,13 @@ class HistoryStore:
         )
         capture_id = cur.lastrowid
         self._conn.executemany(
-            "INSERT INTO vibration_samples (capture_id, timestamp, angle_deg, pan_deg, pan_rate_dps)"
-            " VALUES (?, ?, ?, ?, ?)",
-            [(capture_id, r.timestamp, r.angle_deg, r.pan_deg, r.pan_rate_dps) for r in readings],
+            "INSERT INTO vibration_samples (capture_id, timestamp, angle_deg, pan_deg, pan_rate_dps,"
+            " tilt_rate_dps, tilt_accel_deg) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (capture_id, r.timestamp, r.angle_deg, r.pan_deg, r.pan_rate_dps,
+                 getattr(r, "tilt_rate_dps", None), getattr(r, "tilt_accel_deg", None))
+                for r in readings
+            ],
         )
         self._conn.commit()
         return capture_id
@@ -350,12 +359,13 @@ class HistoryStore:
 
     def get_vibration_samples(self, capture_id: int) -> list[AngleReading]:
         rows = self._conn.execute(
-            "SELECT angle_deg, timestamp, pan_deg, pan_rate_dps FROM vibration_samples"
-            " WHERE capture_id = ? ORDER BY timestamp",
+            "SELECT angle_deg, timestamp, pan_deg, pan_rate_dps, tilt_rate_dps, tilt_accel_deg"
+            " FROM vibration_samples WHERE capture_id = ? ORDER BY timestamp",
             (capture_id,),
         ).fetchall()
         return [
-            AngleReading(angle_deg=row[0], timestamp=row[1], pan_deg=row[2], pan_rate_dps=row[3])
+            AngleReading(angle_deg=row[0], timestamp=row[1], pan_deg=row[2], pan_rate_dps=row[3],
+                         tilt_rate_dps=row[4], tilt_accel_deg=row[5])
             for row in rows
         ]
 

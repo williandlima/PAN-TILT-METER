@@ -2,6 +2,7 @@
 // sensores), com MPU6050 e lib BLE falsos. Protocolo linha-a-linha em stdin:
 //   LIST | READ <uuid> | WRITE <uuid> <hex> | RUN <ms> | QUIT
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <iostream>
 #include <random>
@@ -19,9 +20,13 @@ std::function<void(BLECharacteristic *)> g_onNotify;
 void setup();
 void loop();
 
-// ---- MPU6050 falso: tilt 3,0 Hz (+-0,5 grau), pan 4,5 Hz (+-2 graus/s), bias de fabrica
+// ---- MPU6050 falso: tilt 3,0 Hz (+-0,5 grau), pan 4,5 Hz (+-2 graus/s), bias de fabrica.
+// Mais uma ACELERAÇÃO LATERAL de 12 Hz (translação, sem girar nada), que o
+// acelerômetro confunde com ±LIN_DEG de inclinação e o giro não vê: o app
+// tem de separar uma da outra (1.7.0, fuse_tilt em vibration_stats.py).
 static const double TILT_HZ = 3.0, TILT_AMP_DEG = 0.5, PAN_HZ = 4.5, PAN_AMP_DPS = 2.0;
-static const double BGY = 3.0, BGZ = -2.0;
+static const double LIN_HZ = 12.0, LIN_DEG = 0.6;
+static const double BGX = 1.5, BGY = 3.0, BGZ = -2.0;
 static std::mt19937 rng(7);
 static std::normal_distribution<double> nz(0.0, 0.02);
 static double tNow() { return g_now_us / 1e6; }
@@ -29,28 +34,38 @@ static double tNow() { return g_now_us / 1e6; }
 // inclinação positiva e negativa (ver TILT_SCALE_CORRECTION_NEG/_POS em
 // Config.h): a oscilação real é TILT_AMP_DEG, mas o sensor "vê" uma
 // amplitude menor — a correção do firmware restaura a amplitude verdadeira.
-static double tiltRad() {
-    double trueDeg = TILT_AMP_DEG * sin(2 * M_PI * TILT_HZ * tNow());
+static double tiltRadAt(double t) {
+    double trueDeg = TILT_AMP_DEG * sin(2 * M_PI * TILT_HZ * t);
     // Ângulo bruto do sensor: sentido conforme a montagem (TILT_DIRECTION_SIGN).
     double rawDeg = TILT_DIRECTION_SIGN * trueDeg;
     double scale = rawDeg >= 0 ? TILT_SCALE_CORRECTION_POS : TILT_SCALE_CORRECTION_NEG;
     return (rawDeg / scale) * M_PI / 180;
 }
+static void mockMotionAt(double t, float m[6]) {
+    const double th = tiltRadAt(t);
+    const double lin = tan(LIN_DEG * M_PI / 180) * sin(2 * M_PI * LIN_HZ * t);
+    m[0] = 0; m[1] = sin(th) + lin + nz(rng) * 0.01; m[2] = cos(th);
+    // PAN_SENSOR_SCALE: sensibilidade do giroscópio ~3% abaixo do nominal
+    // (ver PAN_SCALE_CORRECTION em Config.h, calibrado em bancada na 1.6.9).
+    const double userRate = sin(2 * M_PI * PAN_HZ * t);  // sinal do giro do usuário
+    const double PAN_SENSOR_SCALE = 1.0 / (PAN_SCALE_CORRECTION * (1.0 + (userRate >= 0 ? PAN_SCALE_ASYM : -PAN_SCALE_ASYM)));
+    const double w = PAN_DIRECTION_SIGN * PAN_AMP_DPS * PAN_SENSOR_SCALE * sin(2 * M_PI * PAN_HZ * t);
+    // Giro do tilt: a rotação VERDADEIRA em torno do eixo X (o giro não tem
+    // o erro de escala do acelerômetro), no sentido do ângulo bruto.
+    const double tiltRate = TILT_DIRECTION_SIGN * TILT_AMP_DEG * 2 * M_PI * TILT_HZ * cos(2 * M_PI * TILT_HZ * t);
+    m[3] = tiltRate + BGX + nz(rng); m[4] = w * sin(th) + BGY + nz(rng); m[5] = w * cos(th) + BGZ + nz(rng);
+}
 bool Mpu6050::begin() { return true; }
 void Mpu6050::maintain() {}
 bool Mpu6050::readAccelG(float &ax, float &ay, float &az) {
-    double t = tiltRad(); ax = 0; ay = sin(t) + nz(rng) * 0.01; az = cos(t); return true;
+    float m[6]; mockMotionAt(tNow(), m); ax = m[0]; ay = m[1]; az = m[2]; return true;
 }
 bool Mpu6050::readMotion(float &ax, float &ay, float &az, float &gx, float &gy, float &gz) {
-    readAccelG(ax, ay, az);
-    // PAN_SENSOR_SCALE: sensibilidade do giroscópio ~3% abaixo do nominal
-    // (ver PAN_SCALE_CORRECTION em Config.h, calibrado em bancada na 1.6.9).
-    const double userRate = sin(2 * M_PI * PAN_HZ * tNow());  // sinal do giro do usuário
-    const double PAN_SENSOR_SCALE = 1.0 / (PAN_SCALE_CORRECTION * (1.0 + (userRate >= 0 ? PAN_SCALE_ASYM : -PAN_SCALE_ASYM)));
-    double t = tiltRad(), w = PAN_DIRECTION_SIGN * PAN_AMP_DPS * PAN_SENSOR_SCALE * sin(2 * M_PI * PAN_HZ * tNow());
-    gx = nz(rng); gy = w * sin(t) + BGY + nz(rng); gz = w * cos(t) + BGZ + nz(rng);
+    float m[6]; mockMotionAt(tNow(), m);
+    ax = m[0]; ay = m[1]; az = m[2]; gx = m[3]; gy = m[4]; gz = m[5];
     return true;
 }
+#include "FifoMock.h"
 bool Mpu6050::setDlpfForSampleRate(uint16_t) { return true; }
 bool Mpu6050::restoreDefaultDlpf() { return true; }
 bool Mpu6050::writeRegister(uint8_t, uint8_t) { return true; }
@@ -63,6 +78,7 @@ static BLECharacteristic *find(const std::string &u) {
 }
 
 int main() {
+    if (getenv("BLE_MTU")) g_peerMtu = (uint16_t)atoi(getenv("BLE_MTU"));
     g_onNotify = [](BLECharacteristic *c) { printf("N %s %s\n", c->uuid.c_str(), hex(c->value).c_str()); };
     setup();
     std::string line;

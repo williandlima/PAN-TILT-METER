@@ -15,6 +15,8 @@ BLECharacteristic *panChar = nullptr;
 BLECharacteristic *vibrationStatusChar = nullptr;
 BLECharacteristic *vibrationDataChar = nullptr;
 BLECharacteristic *vibrationPanDataChar = nullptr;
+BLECharacteristic *vibrationTiltRateDataChar = nullptr;
+BLEServer *bleServerHandle = nullptr;  // para consultar o MTU negociado
 BLECharacteristic *peaksChar = nullptr;
 BLECharacteristic *panDiagnosticsChar = nullptr;
 BleServer *self = nullptr;  // única instância — usada pelos callbacks estáticos do BLE
@@ -24,7 +26,7 @@ volatile bool restartAdvertisingPending = false;
 
 // Orçamento de handles GATT do serviço. createService(const char*) reserva só
 // 15, e cada characteristic consome 2 (declaração + valor) mais 1 por
-// descritor BLE2902 — este serviço usa 31. Estourando o orçamento a lib não
+// descritor BLE2902 — este serviço usa 34 (1.7.0). Estourando o orçamento a lib não
 // dá erro: só deixa de registrar, em silêncio, as characteristics que não
 // couberam (era o que fazia o app não achar as do Modo Vibração nem a da
 // versão do firmware). Refazer a conta ao adicionar characteristic.
@@ -86,8 +88,8 @@ class VibrationResendCallbacks : public BLECharacteristicCallbacks {
             return;
         }
         uint16_t startIndex = static_cast<uint8_t>(value[0]) | (static_cast<uint16_t>(static_cast<uint8_t>(value[1])) << 8);
-        bool pan = static_cast<uint8_t>(value[2]) != 0;
-        self->handleVibrationResendWrite(startIndex, pan);
+        // 0 = tilt, 1 = pan, 2 = giro do tilt (1.7.0).
+        self->handleVibrationResendWrite(startIndex, static_cast<uint8_t>(value[2]));
     }
 };
 }  // namespace
@@ -98,6 +100,7 @@ void BleServer::begin() {
     BLEDevice::init(BLE_DEVICE_NAME);
     BLEDevice::setMTU(247);  // best-effort: reduz o nº de pacotes se o central negociar MTU maior
     BLEServer *server = BLEDevice::createServer();
+    bleServerHandle = server;
     server->setCallbacks(new ServerCallbacks());
     BLEService *service = server->createService(BLEUUID(SERVICE_UUID), SERVICE_NUM_HANDLES);
 
@@ -140,6 +143,10 @@ void BleServer::begin() {
         service->createCharacteristic(CHAR_VIBRATION_PAN_DATA_UUID, BLECharacteristic::PROPERTY_NOTIFY);
     vibrationPanDataChar->addDescriptor(new BLE2902());
 
+    vibrationTiltRateDataChar =
+        service->createCharacteristic(CHAR_VIBRATION_TILT_RATE_DATA_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+    vibrationTiltRateDataChar->addDescriptor(new BLE2902());
+
     BLECharacteristic *vibrationResendChar =
         service->createCharacteristic(CHAR_VIBRATION_RESEND_UUID, BLECharacteristic::PROPERTY_WRITE);
     vibrationResendChar->setCallbacks(new VibrationResendCallbacks());
@@ -181,14 +188,16 @@ void BleServer::handleVibrationConfigWrite(uint16_t durationS, uint16_t rateHz) 
     _vibration.requestStart(durationS, rateHz);
     _vibrationDataCursor = 0;
     _vibrationPanDataCursor = 0;
+    _vibrationTiltRateDataCursor = 0;
     _lastReportedVibrationStatus = VibrationCapture::Status::Capturing;
 }
 
-void BleServer::handleVibrationResendWrite(uint16_t startIndex, bool pan) {
+void BleServer::handleVibrationResendWrite(uint16_t startIndex, uint8_t channel) {
     // Dois pedidos do mesmo eixo antes de o loop consumir: fica o menor
     // índice. A corrida possível aqui (o loop consumir entre o load e o
     // store) só causa uma retransmissão a mais, que é inofensiva.
-    std::atomic<uint32_t> &request = pan ? _resendPanFrom : _resendTiltFrom;
+    std::atomic<uint32_t> &request =
+        channel == CHANNEL_TILT_RATE ? _resendTiltRateFrom : (channel != CHANNEL_TILT ? _resendPanFrom : _resendTiltFrom);
     if (startIndex < request.load()) {
         request.store(startIndex);
     }
@@ -325,63 +334,96 @@ void BleServer::updateVibrationNotify() {
 
     if (status == VibrationCapture::Status::Error) {
         if (_lastReportedVibrationStatus != VibrationCapture::Status::Error) {
-            uint8_t payload[2] = {static_cast<uint8_t>(status), 0};
-            vibrationStatusChar->setValue(payload, 2);
+            // Byte 2 (1.7.0): o motivo (VibrationCapture::Error).
+            uint8_t payload[3] = {static_cast<uint8_t>(status), 0, static_cast<uint8_t>(_vibration.error())};
+            vibrationStatusChar->setValue(payload, 3);
             vibrationStatusChar->notify();
             _lastReportedVibrationStatus = status;
         }
         return;
     }
 
-    // status == Ready: primeiro esvazia os DOIS buffers de amostras (com
+    // status == Ready: primeiro esvazia os TRÊS buffers de amostras (com
     // pacing entre pacotes) e só então notifica "pronto" na characteristic
     // de status. A ordem importa: o app (ble_source.py) considera a
     // captura concluída assim que recebe esse "pronto" — se ele chegasse
-    // antes dos dados, o app leria um resultado truncado. Tilt primeiro,
-    // pan depois, mas o "pronto" só sai quando os dois terminarem.
+    // antes dos dados, o app leria um resultado truncado. Tilt, pan e giro
+    // do tilt, nessa ordem; o "pronto" só sai quando os três terminarem.
     uint16_t total = _vibration.sampleCount();
-    if (_vibrationDataCursor < total || _vibrationPanDataCursor < total) {
+    if (_vibrationDataCursor < total || _vibrationPanDataCursor < total || _vibrationTiltRateDataCursor < total) {
         if (now - _lastVibrationChunkMs < BLE_VIBRATION_CHUNK_INTERVAL_MS) {
             return;
         }
         _lastVibrationChunkMs = now;
 
         if (_vibrationDataCursor < total) {
-            sendVibrationChunk(vibrationDataChar, _vibrationDataCursor, total, false);
+            sendVibrationChunk(vibrationDataChar, _vibrationDataCursor, total, CHANNEL_TILT);
+        } else if (_vibrationPanDataCursor < total) {
+            sendVibrationChunk(vibrationPanDataChar, _vibrationPanDataCursor, total, CHANNEL_PAN);
         } else {
-            sendVibrationChunk(vibrationPanDataChar, _vibrationPanDataCursor, total, true);
+            sendVibrationChunk(vibrationTiltRateDataChar, _vibrationTiltRateDataCursor, total, CHANNEL_TILT_RATE);
         }
         return;
     }
 
     if (_lastReportedVibrationStatus != VibrationCapture::Status::Ready) {
-        uint8_t payload[4] = {
+        // Bytes 0-3 como sempre (status, progresso, total); 1.7.0 acrescenta
+        // a taxa REAL em mHz (uint32 LE), as amostras repetidas (uint16 LE) e
+        // os canais (bits de VibrationCapture::CHANNEL_*). App antigo lê só
+        // os 4 primeiros.
+        const uint32_t rate = _vibration.rateMilliHz();
+        const uint16_t repeated = _vibration.repeatedSamples();
+        uint8_t payload[11] = {
             static_cast<uint8_t>(status),
             100,
             static_cast<uint8_t>(total & 0xFF),
             static_cast<uint8_t>(total >> 8),
+            static_cast<uint8_t>(rate & 0xFF),
+            static_cast<uint8_t>((rate >> 8) & 0xFF),
+            static_cast<uint8_t>((rate >> 16) & 0xFF),
+            static_cast<uint8_t>((rate >> 24) & 0xFF),
+            static_cast<uint8_t>(repeated & 0xFF),
+            static_cast<uint8_t>(repeated >> 8),
+            _vibration.channels(),
         };
-        vibrationStatusChar->setValue(payload, 4);
+        vibrationStatusChar->setValue(payload, sizeof(payload));
         vibrationStatusChar->notify();
         _lastReportedVibrationStatus = status;
     }
 }
 
 void BleServer::sendVibrationChunk(
-    BLECharacteristic *characteristic, uint16_t &cursor, uint16_t total, bool pan
+    BLECharacteristic *characteristic, uint16_t &cursor, uint16_t total, uint8_t channel
 ) {
-    // Pacotes pequenos: o ATT MTU padrão do BLE (sem negociação) só garante
-    // 20 bytes úteis por notificação — 2 bytes de índice + 8 amostras (16
-    // bytes) = 18 bytes, cabe mesmo sem MTU maior negociado.
-    constexpr uint16_t kSamplesPerPacket = 8;
-    uint16_t remaining = total - cursor;
-    uint16_t chunk = remaining < kSamplesPerPacket ? remaining : kSamplesPerPacket;
+    // Amostras por pacote conforme o MTU NEGOCIADO com o app: sem
+    // negociação o ATT só garante 20 bytes úteis (2 de índice + 8 amostras);
+    // o Windows costuma negociar 247 ou mais, e aí cabem até
+    // kMaxSamplesPerPacket — a transferência de uma captura de 1000 Hz
+    // (30 mil amostras) cai de ~1 min para poucos segundos. Até a 1.6.34 o
+    // pacote era sempre de 8 amostras.
+    constexpr uint16_t kMinSamplesPerPacket = 8;
+    constexpr uint16_t kMaxSamplesPerPacket = 100;
+    uint16_t mtu = 23;
+    if (bleServerHandle != nullptr) {
+        uint16_t peer = bleServerHandle->getPeerMTU(bleServerHandle->getConnId());
+        if (peer > mtu) {
+            mtu = peer;
+        }
+    }
+    uint16_t perPacket = static_cast<uint16_t>((mtu - 3 - 2) / 2);
+    if (perPacket < kMinSamplesPerPacket) perPacket = kMinSamplesPerPacket;
+    if (perPacket > kMaxSamplesPerPacket) perPacket = kMaxSamplesPerPacket;
 
-    uint8_t payload[2 + kSamplesPerPacket * 2];
+    uint16_t remaining = total - cursor;
+    uint16_t chunk = remaining < perPacket ? remaining : perPacket;
+
+    uint8_t payload[2 + kMaxSamplesPerPacket * 2];
     payload[0] = static_cast<uint8_t>(cursor & 0xFF);
     payload[1] = static_cast<uint8_t>(cursor >> 8);
     for (uint16_t i = 0; i < chunk; i++) {
-        int16_t sample = pan ? _vibration.panSampleAt(cursor + i) : _vibration.sampleAt(cursor + i);
+        int16_t sample = channel == CHANNEL_PAN         ? _vibration.panSampleAt(cursor + i)
+                         : channel == CHANNEL_TILT_RATE ? _vibration.tiltRateSampleAt(cursor + i)
+                                                        : _vibration.sampleAt(cursor + i);
         payload[2 + i * 2] = static_cast<uint8_t>(sample & 0xFF);
         payload[2 + i * 2 + 1] = static_cast<uint8_t>((sample >> 8) & 0xFF);
     }
@@ -409,6 +451,7 @@ void BleServer::update() {
     }
     consumeResend(_resendTiltFrom, _vibrationDataCursor);
     consumeResend(_resendPanFrom, _vibrationPanDataCursor);
+    consumeResend(_resendTiltRateFrom, _vibrationTiltRateDataCursor);
     notifyAngles();
     updateVibrationNotify();
 }
