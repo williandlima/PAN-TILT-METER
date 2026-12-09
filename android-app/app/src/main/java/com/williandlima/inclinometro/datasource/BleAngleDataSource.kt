@@ -403,8 +403,8 @@ class BleAngleDataSource(
         // pan, e cada notificação pode esperar um intervalo de conexão
         // (~50 ms no pior caso): com a margem fixa de 30 s, uma captura de
         // 500 Hz x 20 s estourava o tempo antes do "pronto" (revisão).
-        val samples = minOf(10000L, durationS.toLong() * rateHz.toLong())
-        val transferS = (2 * samples / 8) * 50L / 1000L
+        val expectedSamples = minOf(10000L, durationS.toLong() * rateHz.toLong())
+        val transferS = (2 * expectedSamples / 8) * 50L / 1000L
         val timeoutS = durationS + BleContract.VIBRATION_CAPTURE_TIMEOUT_MARGIN_S + transferS
         val result = withTimeout(timeoutS * 1000L) {
             // Escreve a config sequencialmente, na mesma coroutine (contexto
