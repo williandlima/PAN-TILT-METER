@@ -1480,9 +1480,19 @@ Outros achados da revisão, corrigidos junto:
 - taxa real: o instante de cada esvaziamento da FIFO é tomado antes da
   leitura (o primeiro, maior, atrasava a referência);
 - app desktop: banda do filtro calculada pela taxa nominal (100/s medidos
-  como 99,4 Hz mostravam 10 Hz em vez de 21); taxa de 10/s removida do
-  diálogo (filtro de 5 Hz com Nyquist de 5 Hz); falha ao ler a taxa real
-  pela USB não derruba mais a captura.
+  como 99,4 Hz mostravam 10 Hz em vez de 21) e pela tabela antiga em captura
+  de firmware < 1.7.0; taxa de 10/s removida do diálogo (filtro de 5 Hz com
+  Nyquist de 5 Hz); falha ao ler a taxa real ou o giro do tilt pela USB não
+  derruba mais a captura; versão de firmware desconhecida limita a 500/s, e
+  sem taxa medida a taxa assumida é no máximo 500/s; a espera pelo "pronto"
+  no BLE só desiste após 15 s sem chegar nada (a transferência de 3 canais
+  no MTU mínimo passava da margem fixa);
+- segunda revisão: o pan entra no modo de captura dentro de
+  `VibrationCapture::start()` (antes, no loop, perdia o primeiro esvaziamento
+  da FIFO); extremos do pan vistos durante a captura só entram no mín/máx se
+  o movimento for mantido; o CCCD do giro do tilt é limpo a cada desconexão
+  (a lib o guardava para o próximo app); pedido de retransmissão com canal
+  desconhecido é ignorado (rebobinava o pan).
 
 ## Modo Vibração a 1000 amostras/s, com giroscópio no tilt (v1.7.0)
 

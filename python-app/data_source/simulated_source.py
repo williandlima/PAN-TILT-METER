@@ -50,6 +50,10 @@ PAN_VIB_BIAS_DPS = 0.3
 
 
 class SimulatedAngleSource(IAngleDataSource):
+    # A captura simulada segue as regras do firmware 1.7.0+ (até 1000/s, taxa
+    # medida, giro no tilt): o diálogo do Modo Vibração usa isto.
+    vibration_firmware_model = "1.7.1"
+
     def __init__(
         self,
         center_deg: float = 0.0,
@@ -235,7 +239,8 @@ class SimulatedAngleSource(IAngleDataSource):
                         self._vibration_stop_event.wait(wait)
             on_done(
                 build_vibration_readings(
-                    angles, pan_rates, rate_hz, t0, tilt_rates_dps=tilt_rates, requested_rate_hz=rate_hz
+                    angles, pan_rates, rate_hz, t0, tilt_rates_dps=tilt_rates, requested_rate_hz=rate_hz,
+                    rate_measured=True,
                 ),
                 None,
             )

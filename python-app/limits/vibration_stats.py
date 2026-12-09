@@ -166,13 +166,18 @@ def capture_rate_hz(readings: list["AngleReading"], fallback: float = 0.0) -> fl
     return float(fallback)
 
 
-def dlpf_bandwidth_hz(rate_hz: float) -> float:
+def dlpf_bandwidth_hz(rate_hz: float, legacy: bool = False) -> float:
     """Banda do filtro interno do MPU6050 durante a captura (espelha
     Mpu6050::setDlpfForSampleRate do firmware 1.7.0): o que vibra acima dela
     chega atenuado. O firmware escolhe pela taxa NOMINAL 1000/N; aqui chega a
     taxa REAL medida (o relógio do sensor erra ~1%), então ela é levada de
     volta à nominal antes de comparar — 100/s medidos como 99,4 Hz davam o
-    filtro de 10 Hz em vez de 21 (revisão)."""
+    filtro de 10 Hz em vez de 21 (revisão).
+
+    `legacy`: captura de firmware anterior à 1.7.0 (sem taxa medida), que
+    usava 21 Hz abaixo de 200/s, 44 até 400/s e 94 acima."""
+    if legacy:
+        return 94.0 if rate_hz >= 400 else 44.0 if rate_hz >= 200 else 21.0
     if rate_hz <= 0:
         return 5.0
     nominal = 1000.0 / max(1, round(1000.0 / rate_hz))

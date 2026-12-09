@@ -128,6 +128,13 @@ CONNECT_TIMEOUT_S = 10.0
 # perdidos, mas curto o bastante para o usuário perceber a queda na hora.
 NOTIFY_TIMEOUT_S = 5.0
 VIBRATION_TIMEOUT_MARGIN_S = 30.0
+# Depois do tempo da captura, a espera pelo "pronto" só desiste se ficar este
+# tempo sem chegar NADA do ESP32 (status ou pacote de dados): a transferência
+# de 3 canais de até 10000 amostras, num adaptador que fica no MTU mínimo,
+# passa de um minuto e estourava a margem fixa (revisão).
+VIBRATION_TRANSFER_IDLE_S = 15.0
+# Firmware anterior à 1.7.0 não informa a taxa real e amostra no máximo a 500/s.
+LEGACY_MAX_RATE_HZ = 500.0
 
 # Retransmissão de amostras perdidas na captura de vibração (firmware >=
 # 1.4.0). Notificação BLE não tem confirmação: se a fila do rádio do ESP32
@@ -446,8 +453,10 @@ class BleAngleSource(IAngleDataSource):
         ready: dict[str, int] = {}
         error_holder: list[str] = []
         done_event = asyncio.Event()
+        last_activity = [time.monotonic()]
 
         def _on_status(_characteristic, raw: bytearray) -> None:
+            last_activity[0] = time.monotonic()
             if len(raw) < 2:
                 return
             status, progress = raw[0], raw[1]
@@ -489,6 +498,7 @@ class BleAngleSource(IAngleDataSource):
 
         def _handler(channel: int):
             def _on_data(_characteristic, raw: bytearray) -> None:
+                last_activity[0] = time.monotonic()
                 _decode_packet_into(channels[channel], raw)
                 _report_transfer_progress()
             return _on_data
@@ -509,11 +519,17 @@ class BleAngleSource(IAngleDataSource):
             config = struct.pack("<HH", int(duration_s), int(rate_hz))
             await client.write_gatt_char(VIBRATION_CONFIG_CHARACTERISTIC_UUID, config, response=True)
 
-            try:
-                await asyncio.wait_for(done_event.wait(), timeout=duration_s + VIBRATION_TIMEOUT_MARGIN_S)
-            except asyncio.TimeoutError:
-                on_done(None, "Tempo esgotado aguardando a captura de vibração.")
-                return
+            capture_deadline = time.monotonic() + duration_s + VIBRATION_TIMEOUT_MARGIN_S
+            while not done_event.is_set():
+                try:
+                    await asyncio.wait_for(done_event.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+                now = time.monotonic()
+                if (not done_event.is_set() and now > capture_deadline
+                        and now - last_activity[0] > VIBRATION_TRANSFER_IDLE_S):
+                    on_done(None, "Tempo esgotado aguardando a captura de vibração.")
+                    return
 
             if error_holder:
                 on_done(None, error_holder[0])
@@ -538,7 +554,8 @@ class BleAngleSource(IAngleDataSource):
             # Taxa REAL medida pelo firmware (1.7.0+); firmware antigo amostra
             # na taxa pedida, contada pelo cristal do ESP32.
             measured = ready.get("rate_mhz", 0) > 0
-            real_rate = ready["rate_mhz"] / 1000.0 if measured else float(rate_hz)
+            # Sem a taxa medida (firmware < 1.7.0), ele limitou a 500/s.
+            real_rate = ready["rate_mhz"] / 1000.0 if measured else min(float(rate_hz), LEGACY_MAX_RATE_HZ)
             t_start = time.time() - sample_count / real_rate
 
             def series(channel: int, scale: float) -> list[float] | None:

@@ -1018,7 +1018,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Modo Vibração", "Esta fonte de dados não suporta captura de vibração.")
             return
 
-        dialog = VibrationConfigDialog(self, getattr(self._source, "firmware_version", None))
+        fw = getattr(self._source, "firmware_version", None) or getattr(self._source, "vibration_firmware_model", None)
+        dialog = VibrationConfigDialog(self, fw)
         if dialog.exec_() != VibrationConfigDialog.Accepted:
             return
         duration_s, rate_hz = dialog.result_values()

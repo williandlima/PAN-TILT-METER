@@ -709,12 +709,13 @@ class ModbusAngleSource(IAngleDataSource):
             capture_finished_at = time.time()
             # Taxa REAL (firmware >= 1.7.0); firmware antigo não tem esses
             # registradores e amostra na taxa pedida.
-            real_rate, repeated, channels, measured = float(rate_hz), 0, 0x03, False
+            # Sem a taxa medida (firmware < 1.7.0), ele limitou a 500/s.
+            real_rate, repeated, channels, measured = min(float(rate_hz), 500.0), 0, 0x03, False
             try:
                 hi, lo, repeated, _err, channels = self._transact(read_info)
                 if (hi << 16 | lo) > 0:
                     real_rate, measured = (hi << 16 | lo) / 1000.0, True
-            except (_SlaveRejected, IOError):
+            except (_SlaveRejected, IOError, ValueError):
                 # Firmware < 1.7.0, ou a leitura falhou: segue com a taxa
                 # pedida em vez de perder a captura inteira (revisão).
                 pass
@@ -779,9 +780,15 @@ class ModbusAngleSource(IAngleDataSource):
 
                 angles.extend(_to_signed16(raw) / ANGLE_SCALE for raw in self._transact(read_block))
                 if tilt_rate_supported:
-                    tilt_rates.extend(
-                        _to_signed16(raw) / PAN_RATE_SCALE for raw in self._transact(read_tilt_rate_block)
-                    )
+                    # Canal opcional: se falhar, a captura segue sem ele (só
+                    # acelerômetro no tilt), em vez de perder tudo (revisão).
+                    try:
+                        tilt_rates.extend(
+                            _to_signed16(raw) / PAN_RATE_SCALE for raw in self._transact(read_tilt_rate_block)
+                        )
+                    except (_SlaveRejected, IOError):
+                        tilt_rate_supported = False
+                        tilt_rates = []
                 if pan_supported:
                     try:
                         pan_rates.extend(_to_signed16(raw) / PAN_RATE_SCALE for raw in self._transact(read_pan_block))

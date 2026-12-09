@@ -381,6 +381,10 @@ private:
     // Modo Vibração (setCaptureHold).
     bool _captureHold = false;
     float _heldDeltaDeg = 0.0f;
+    // Extremos vistos durante a captura: só entram no peak-hold se o
+    // movimento for mantido na saída (senão o eixo estava parado).
+    float _heldMinDeg = 0.0f, _heldMaxDeg = 0.0f;
+    bool _heldHasPeaks = false;
     uint32_t _shockUntilMs = 0;
     uint32_t _shockSamplesTotal = 0;
     bool _wasInShock = false;

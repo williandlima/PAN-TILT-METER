@@ -608,7 +608,7 @@ def generate_vibration_report(
     rate_txt = f"{rate_hz:.3f} amostras/s" + (" (medida no ESP32)" if rate_measured else "")
     if requested_rate_hz:
         rate_txt += f"; pedida {requested_rate_hz:.0f}"
-    dlpf = dlpf_bandwidth_hz(rate_hz) if rate_hz else 0.0
+    dlpf = dlpf_bandwidth_hz(rate_hz, legacy=not rate_measured) if rate_hz else 0.0
 
     rows = [
         ["Modo", mode_label],

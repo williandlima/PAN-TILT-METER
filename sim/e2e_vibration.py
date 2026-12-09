@@ -103,6 +103,8 @@ async def capture(exe, duration_s, rate_hz, drop_rate=0.0, mtu=23, extra_env=Non
     stop.set(); await pump_task
     client.run(5000)  # 5 s depois: janelas parado/movimento voltaram
     result["pan_after"] = await read_pan()
+    pk = bytes(await client.read_gatt_char("6e6e000c-3c17-4a2e-8f4b-1a2b3c4d5e6f"))
+    result["pan_min"], result["pan_max"] = (int.from_bytes(pk[i:i + 2], "little", signed=True) / 100.0 for i in (4, 6))
     client.close()
     return result, client, time.monotonic() - t0
 
@@ -177,8 +179,9 @@ async def main():
     for rate in (1000, 500, 250):
         r, c, w = await capture(exe, DUR, rate, mtu=247, extra_env={"PAN_STILL": "1"})
         drift = abs(r["pan_after"] - r["pan_before"])
-        good = not r.get("err") and drift < 0.05
-        print(f"  {rate}/s: {r['pan_before']:+.2f}° antes, {r['pan_after']:+.2f}° 5 s depois  "
+        good = not r.get("err") and drift < 0.05 and max(abs(r["pan_min"]), abs(r["pan_max"])) < 0.06
+        print(f"  {rate}/s: {r['pan_before']:+.2f}° antes, {r['pan_after']:+.2f}° 5 s depois, "
+              f"mín/máx {r['pan_min']:+.2f}°/{r['pan_max']:+.2f}°  "
               f"{'OK' if good else 'FALHOU'}" + (f"  ERRO: {r['err']}" if r.get("err") else ""))
         ok &= good
     # App que não assina o giro do tilt (Android 2.5.0): o firmware não manda

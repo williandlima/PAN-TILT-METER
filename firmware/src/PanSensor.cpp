@@ -371,14 +371,21 @@ void PanSensor::setCaptureHold(bool on) {
     _captureHold = on;
     if (on) {
         _heldDeltaDeg = 0.0f;
+        _heldHasPeaks = false;
         return;
     }
     // Eixo parado durante a captura: o que se acumulou é resíduo (bias,
-    // vibração), não giro — descontado, como o ZUPT faria.
+    // vibração), não giro — descontado, como o ZUPT faria, e os extremos
+    // dessa captura não entram no mín/máx (o eixo não se moveu). Movimento
+    // mantido: os extremos vistos entram.
     if (fabsf(_heldDeltaDeg) < PAN_CAPTURE_STILL_DEG) {
         _panDeg -= _heldDeltaDeg;
         clampIntegrator();
+    } else if (_heldHasPeaks) {
+        _peaks.push(_heldMinDeg);
+        _peaks.push(_heldMaxDeg);
     }
+    _heldHasPeaks = false;
     _heldDeltaDeg = 0.0f;
     // Volta ao caminho normal com tudo o que é histórico recomeçando: o que
     // foi visto com o filtro aberto não vale.
@@ -407,7 +414,14 @@ void PanSensor::addCaptureDeltaDeg(float deltaDeg) {
     _panDeg += deltaDeg;
     clampIntegrator();
     _heldDeltaDeg += _panDeg - before;
-    _peaks.push(readPanDeg());
+    const float v = readPanDeg();
+    if (!_heldHasPeaks) {
+        _heldMinDeg = _heldMaxDeg = v;
+        _heldHasPeaks = true;
+    } else {
+        _heldMinDeg = fminf(_heldMinDeg, v);
+        _heldMaxDeg = fmaxf(_heldMaxDeg, v);
+    }
 }
 
 void PanSensor::closeWindow(uint32_t now) {

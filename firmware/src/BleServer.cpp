@@ -198,8 +198,11 @@ void BleServer::handleVibrationResendWrite(uint16_t startIndex, uint8_t channel)
     // Dois pedidos do mesmo eixo antes de o loop consumir: fica o menor
     // índice. A corrida possível aqui (o loop consumir entre o load e o
     // store) só causa uma retransmissão a mais, que é inofensiva.
+    if (channel > CHANNEL_TILT_RATE) {
+        return;  // canal desconhecido: ignora (antes rebobinava o pan)
+    }
     std::atomic<uint32_t> &request =
-        channel == CHANNEL_TILT_RATE ? _resendTiltRateFrom : (channel != CHANNEL_TILT ? _resendPanFrom : _resendTiltFrom);
+        channel == CHANNEL_TILT_RATE ? _resendTiltRateFrom : (channel == CHANNEL_PAN ? _resendPanFrom : _resendTiltFrom);
     if (startIndex < request.load()) {
         request.store(startIndex);
     }
@@ -443,6 +446,12 @@ void BleServer::sendVibrationChunk(
 void BleServer::update() {
     if (restartAdvertisingPending) {
         restartAdvertisingPending = false;
+        // A lib guarda o CCCD de uma conexão para a outra: um app que caiu
+        // sem cancelar a assinatura deixava o giro do tilt "assinado" para o
+        // próximo (ex.: Android), que recebia um terço a mais de dados.
+        if (vibrationTiltRateCccd != nullptr) {
+            vibrationTiltRateCccd->setNotifications(false);
+        }
         BLEDevice::startAdvertising();
     }
     if (_calibratePending) {

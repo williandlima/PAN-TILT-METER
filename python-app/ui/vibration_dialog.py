@@ -35,21 +35,22 @@ DEFAULT_RATE_HZ = 500
 DEFAULT_DURATION_S = 20
 
 
-def _dlpf_hz(rate_hz: float) -> float:
+def _dlpf_hz(rate_hz: float, legacy: bool = False) -> float:
     from limits.vibration_stats import dlpf_bandwidth_hz
 
-    return dlpf_bandwidth_hz(rate_hz)
+    return dlpf_bandwidth_hz(rate_hz, legacy=legacy)
 
 
 def firmware_supports_1khz(version: str | None) -> bool:
-    """True para firmware >= 1.7.0 (ou versão desconhecida: o firmware
-    limita de qualquer jeito)."""
+    """True para firmware >= 1.7.0. Versão desconhecida conta como antiga:
+    firmware antigo limita a 500/s sem avisar a taxa real, e o app calcularia
+    as frequências com a pedida (o dobro, a 1000/s)."""
     if not version:
-        return True
+        return False
     try:
         return tuple(int(p) for p in version.split(".")[:3]) >= (1, 7, 0)
     except ValueError:
-        return True
+        return False
 
 
 class VibrationConfigDialog(QDialog):
@@ -132,7 +133,7 @@ class VibrationConfigDialog(QDialog):
         else:
             self.capacity_note.setText(
                 f"{requested} amostras por eixo. Mede de {1.0 / duration:.2f} Hz (resolução) até "
-                f"{nyquist:.0f} Hz (Nyquist); o filtro do sensor fica em {_dlpf_hz(rate):.0f} Hz, "
+                f"{nyquist:.0f} Hz (Nyquist); o filtro do sensor fica em {_dlpf_hz(rate, self._legacy):.0f} Hz, "
                 f"e o que vibra acima disso chega atenuado."
             )
             self.capacity_note.setStyleSheet("color: #888;")
@@ -193,7 +194,8 @@ def capture_header(stats: "VibrationStats", rate_hz: float, requested_hz: float 
         f"Amostras: {stats.n_samples} &nbsp;|&nbsp; duração efetiva: {stats.duration_s:.2f} s &nbsp;|&nbsp; "
         f"taxa: {rate_txt}<br>"
         f"Resolução de frequência: {rate_hz / max(stats.n_samples, 1):.3f} Hz &nbsp;|&nbsp; "
-        f"faixa útil até {min(rate_hz / 2.0, _dlpf_hz(rate_hz)):.0f} Hz (filtro do sensor {_dlpf_hz(rate_hz):.0f} Hz)"
+        f"faixa útil até {min(rate_hz / 2.0, _dlpf_hz(rate_hz, not measured)):.0f} Hz "
+        f"(filtro do sensor {_dlpf_hz(rate_hz, not measured):.0f} Hz)"
     )
     if repeated:
         text += f"<br><span style='color:#c62828'>{repeated} amostras com leitura inválida foram repetidas.</span>"

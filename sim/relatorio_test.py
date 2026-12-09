@@ -404,6 +404,14 @@ try:
     hs = HistoryStore(":memory:")
     cid = hs.save_vibration_capture("ble", 5, fs, g)
     back = hs.get_vibration_samples(cid)
+    from limits.vibration_stats import dlpf_bandwidth_hz
+    from ui.vibration_dialog import firmware_supports_1khz
+    check("filtro do sensor: taxa nominal (99,4 Hz medidos = 100/s -> 21 Hz) e tabela antiga sem taxa medida",
+          dlpf_bandwidth_hz(99.4) == 21.0 and dlpf_bandwidth_hz(1006.9) == 184.0
+          and dlpf_bandwidth_hz(50.0, legacy=True) == 21.0 and dlpf_bandwidth_hz(500.0, legacy=True) == 94.0)
+    check("versão de firmware desconhecida conta como antiga (até 500/s)",
+          not firmware_supports_1khz(None) and not firmware_supports_1khz("?")
+          and firmware_supports_1khz("1.7.1") and not firmware_supports_1khz("1.6.34"))
     check("histórico guarda o giro do tilt e o ângulo do acelerômetro",
           back[10].tilt_rate_dps == g[10].tilt_rate_dps and back[10].tilt_accel_deg == g[10].tilt_accel_deg)
 except Exception as exc:  # noqa: BLE001

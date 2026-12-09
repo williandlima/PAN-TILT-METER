@@ -58,6 +58,11 @@ bool VibrationCapture::start(uint16_t durationS, uint16_t rateHz) {
     _rateMilliHz = nominalMilliHz();
     _startUs = micros();
     _lastDataUs = _startUs;
+    // O pan passa a andar com as amostras da FIFO JÁ AQUI, antes do primeiro
+    // esvaziamento: ligado no loop (como na 1.7.1 inicial), as amostras do
+    // primeiro esvaziamento eram jogadas fora e o pan ainda lia os
+    // registradores com o filtro aberto nessa iteração (revisão).
+    _pan.setCaptureHold(true);
     if (!_mpu.startFifo()) {
         fail(Error::BusError);
         return false;
@@ -69,6 +74,7 @@ bool VibrationCapture::start(uint16_t durationS, uint16_t rateHz) {
 void VibrationCapture::fail(Error error) {
     _mpu.stopFifo();
     _mpu.restoreDefaultDlpf();
+    _pan.setCaptureHold(false);
     _error = error;
     _status = Status::Error;
 }
@@ -78,6 +84,7 @@ void VibrationCapture::finish() {
     // Devolve a banda estreita para a leitura contínua, que precisa de
     // estabilidade e não de banda.
     _mpu.restoreDefaultDlpf();
+    _pan.setCaptureHold(false);
     // Taxa real: amostras do chip entre o primeiro e o último esvaziamento
     // da FIFO, sobre o tempo do cristal do ESP32 entre eles. Cada esvaziamento
     // pega tudo o que o chip produziu até ali, então os dois extremos têm o
