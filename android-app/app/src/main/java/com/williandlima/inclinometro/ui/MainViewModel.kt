@@ -12,6 +12,7 @@ import com.williandlima.inclinometro.datasource.BleContract
 import com.williandlima.inclinometro.datasource.BleScanner
 import com.williandlima.inclinometro.datasource.ConnectionMode
 import com.williandlima.inclinometro.datasource.SimulatedAngleDataSource
+import com.williandlima.inclinometro.datasource.VibrationReadings
 import com.williandlima.inclinometro.limits.DEFAULT_RETENTION_DAYS
 import com.williandlima.inclinometro.limits.HistoryExport
 import com.williandlima.inclinometro.limits.HistoryRepository
@@ -183,7 +184,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var lastVibrationCaptureId: Long? = null
     private var lastVibrationReadings: List<AngleReading> = emptyList()
-    private var lastVibrationRateHz: Int = 0
+    private var lastVibrationRateHz: Double = 0.0
 
     fun setMode(mode: ConnectionMode) {
         if (!_uiState.value.running) {
@@ -763,17 +764,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                val captureId = repository.saveVibrationCapture(mode, durationS, rateHz, readings)
-                val tilt = VibrationStatsCalculator.analyzeAxis(readings, rateHz, LimitAxis.TILT)
+                // Taxa REAL (firmware >= 1.7.0 mede; arredonda o pedido para
+                // 1000/N amostras/s): é dela que saem as frequências.
+                val realRate = VibrationReadings.effectiveRateHz(readings, rateHz.toDouble())
+                val captureId = repository.saveVibrationCapture(mode, durationS, Math.round(realRate).toInt(), readings)
+                val tilt = VibrationStatsCalculator.analyzeAxis(readings, realRate, LimitAxis.TILT)
                 val pan = if (VibrationStatsCalculator.hasPanSamples(readings)) {
-                    VibrationStatsCalculator.analyzeAxis(readings, rateHz, LimitAxis.PAN)
+                    VibrationStatsCalculator.analyzeAxis(readings, realRate, LimitAxis.PAN)
                 } else {
                     null
                 }
 
                 lastVibrationCaptureId = captureId
                 lastVibrationReadings = readings
-                lastVibrationRateHz = rateHz
+                lastVibrationRateHz = realRate
 
                 _uiState.update {
                     it.copy(
@@ -808,7 +812,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (readings.isEmpty()) return@reportOrNull null
         val captureInfo = repository.listVibrationCaptures().firstOrNull { it.id == captureId }
             ?: return@reportOrNull null
-        val rateHz = lastVibrationRateHz.coerceAtLeast(1)
+        val rateHz = lastVibrationRateHz.coerceAtLeast(1.0)
         val tilt = VibrationStatsCalculator.analyzeAxis(readings, rateHz, LimitAxis.TILT)
         val pan = if (VibrationStatsCalculator.hasPanSamples(readings)) {
             VibrationStatsCalculator.analyzeAxis(readings, rateHz, LimitAxis.PAN)

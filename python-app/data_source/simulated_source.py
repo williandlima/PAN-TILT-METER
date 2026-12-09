@@ -50,6 +50,10 @@ PAN_VIB_BIAS_DPS = 0.3
 
 
 class SimulatedAngleSource(IAngleDataSource):
+    # A captura simulada segue as regras do firmware 1.7.0+ (até 1000/s, taxa
+    # medida, giro no tilt): o diálogo do Modo Vibração usa isto.
+    vibration_firmware_model = "1.7.1"
+
     def __init__(
         self,
         center_deg: float = 0.0,
@@ -199,32 +203,47 @@ class SimulatedAngleSource(IAngleDataSource):
           propósito: é ele que exercita a remoção de tendência linear da
           conversão taxa→ângulo, que é a parte não trivial do caminho.
         """
-        interval = 1.0 / rate_hz
-        n_samples = max(1, int(duration_s * rate_hz))
+        # Mesma regra do firmware 1.7.0: 1 a cada N amostras de 1 kHz.
+        rate_hz = 1000.0 / max(1, round(1000.0 / max(rate_hz, 1.0)))
+        n_samples = max(1, min(10000, int(round(duration_s * rate_hz))))
         angles: list[float] = []
+        tilt_rates: list[float] = []
         pan_rates: list[float] = []
         pan_rate_amplitude = PAN_VIB_AMPLITUDE_DEG * 2 * math.pi * PAN_VIB_FREQ_HZ
         t0 = time.time()
+        chunk = max(1, int(rate_hz / 20))  # dorme a cada ~50 ms, não a cada amostra
         try:
             for i in range(n_samples):
                 if self._vibration_stop_event.is_set():
                     on_done(None, "Captura cancelada pelo usuário.")
                     return
-                now = time.time()
-                elapsed = now - t0
-                angles.append(
-                    0.15 * math.sin(2 * math.pi * 1.3 * elapsed)
-                    + 0.05 * math.sin(2 * math.pi * 5.0 * elapsed + 0.7)
-                    + random.gauss(0.0, 0.03)
+                elapsed = i / rate_hz
+                w1, w2 = 2 * math.pi * 1.3, 2 * math.pi * 5.0
+                true_tilt = 0.15 * math.sin(w1 * elapsed) + 0.05 * math.sin(w2 * elapsed + 0.7)
+                # Acelerômetro: rotação + uma aceleração lateral de 9 Hz que o
+                # giro não vê (é o que a fusão do app separa) + ruído.
+                angles.append(true_tilt + 0.08 * math.sin(2 * math.pi * 9.0 * elapsed) + random.gauss(0.0, 0.03))
+                tilt_rates.append(
+                    0.15 * w1 * math.cos(w1 * elapsed) + 0.05 * w2 * math.cos(w2 * elapsed + 0.7)
+                    + 0.4 + random.gauss(0.0, 0.05)
                 )
                 pan_rates.append(
                     pan_rate_amplitude * math.cos(2 * math.pi * PAN_VIB_FREQ_HZ * elapsed)
                     + PAN_VIB_BIAS_DPS
                     + random.gauss(0.0, 0.05)
                 )
-                on_progress(min(100.0, 100.0 * (i + 1) / n_samples))
-                self._vibration_stop_event.wait(interval)
-            on_done(build_vibration_readings(angles, pan_rates, rate_hz, t0), None)
+                if i % chunk == 0:
+                    on_progress(min(100.0, 100.0 * (i + 1) / n_samples))
+                    wait = t0 + elapsed - time.time()
+                    if wait > 0:
+                        self._vibration_stop_event.wait(wait)
+            on_done(
+                build_vibration_readings(
+                    angles, pan_rates, rate_hz, t0, tilt_rates_dps=tilt_rates, requested_rate_hz=rate_hz,
+                    rate_measured=True,
+                ),
+                None,
+            )
         except Exception as exc:  # noqa: BLE001
             on_done(None, str(exc))
         finally:

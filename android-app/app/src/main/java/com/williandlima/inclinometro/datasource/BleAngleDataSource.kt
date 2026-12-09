@@ -70,6 +70,10 @@ class BleAngleDataSource(
 
     private var pendingWriteContinuation: CancellableContinuation<Unit>? = null
     private var vibrationStatusListener: ((status: Int, progress: Int, totalSamples: Int) -> Unit)? = null
+    // Firmware >= 1.7.0: taxa REAL da captura (mHz, 0 = não informada) e
+    // motivo do erro, que chegam na mesma notificação de status.
+    @Volatile private var vibrationRateMilliHz: Long = 0
+    @Volatile private var vibrationErrorCode: Int = 0
     private var vibrationDataListener: ((startIndex: Int, samples: ShortArray, pan: Boolean) -> Unit)? = null
 
     private val gattOperationQueue = ArrayDeque<() -> Unit>()
@@ -298,10 +302,18 @@ class BleAngleDataSource(
                 if (raw.size < 2) return
                 val status = raw[0].toInt() and 0xFF
                 val progress = raw[1].toInt() and 0xFF
-                val total = if (raw.size >= 4) {
+                val total = if (raw.size >= 4 && status == 2) {
                     (raw[2].toInt() and 0xFF) or ((raw[3].toInt() and 0xFF) shl 8)
                 } else {
                     0
+                }
+                if (status == 2 && raw.size >= 8) {
+                    var rate = 0L
+                    for (i in 0 until 4) rate = rate or ((raw[4 + i].toLong() and 0xFFL) shl (8 * i))
+                    vibrationRateMilliHz = rate
+                }
+                if (status == 3) {
+                    vibrationErrorCode = if (raw.size >= 3) raw[2].toInt() and 0xFF else 0
                 }
                 vibrationStatusListener?.invoke(status, progress, total)
             }
@@ -377,6 +389,8 @@ class BleAngleDataSource(
         val samples = sortedMapOf<Int, Short>()
         val panSamples = sortedMapOf<Int, Short>()
         var totalExpected: Int? = null
+        vibrationRateMilliHz = 0
+        vibrationErrorCode = 0
 
         val config = ByteArray(4)
         config[0] = (durationS and 0xFF).toByte()
@@ -384,7 +398,14 @@ class BleAngleDataSource(
         config[2] = (rateHz and 0xFF).toByte()
         config[3] = ((rateHz shr 8) and 0xFF).toByte()
 
-        val timeoutS = durationS + BleContract.VIBRATION_CAPTURE_TIMEOUT_MARGIN_S
+        // Tempo da transferência incluído (firmware 1.7.0+: até 10000 amostras
+        // por canal). Sem MTU negociado saem 8 amostras por pacote, tilt e
+        // pan, e cada notificação pode esperar um intervalo de conexão
+        // (~50 ms no pior caso): com a margem fixa de 30 s, uma captura de
+        // 500 Hz x 20 s estourava o tempo antes do "pronto" (revisão).
+        val expectedSamples = minOf(10000L, durationS.toLong() * rateHz.toLong())
+        val transferS = (2 * expectedSamples / 8) * 50L / 1000L
+        val timeoutS = durationS + BleContract.VIBRATION_CAPTURE_TIMEOUT_MARGIN_S + transferS
         val result = withTimeout(timeoutS * 1000L) {
             // Escreve a config sequencialmente, na mesma coroutine (contexto
             // estruturado) — só depois entra em espera pelas notificações.
@@ -406,7 +427,7 @@ class BleAngleDataSource(
                         3 -> {
                             if (continuation.isActive) {
                                 continuation.resumeWithException(
-                                    IOException("Firmware reportou erro durante a captura de vibração.")
+                                    IOException(vibrationErrorMessage(vibrationErrorCode))
                                 )
                             }
                         }
@@ -438,8 +459,11 @@ class BleAngleDataSource(
         rateHz: Int,
     ): List<AngleReading> {
         val total = samples.size
+        // Taxa REAL medida pelo firmware >= 1.7.0; firmware antigo amostra na
+        // taxa pedida.
+        val realRate = if (vibrationRateMilliHz > 0) vibrationRateMilliHz / 1000.0 else rateHz.toDouble()
         val now = System.currentTimeMillis()
-        val startMillis = now - (total * 1000L) / rateHz
+        val startMillis = now - Math.round(total * 1000.0 / realRate)
         val angles = samples.entries.sortedBy { it.key }
             .map { it.value / BleContract.ANGLE_SCALE }
             .toDoubleArray()
@@ -452,7 +476,19 @@ class BleAngleDataSource(
                 .map { it.value / BleContract.PAN_RATE_SCALE }
                 .toDoubleArray()
         }
-        return VibrationReadings.build(angles, panRates, rateHz, startMillis)
+        return VibrationReadings.build(angles, panRates, realRate, startMillis)
+    }
+
+    private fun vibrationErrorMessage(code: Int): String {
+        val base = "Firmware reportou erro durante a captura de vibração"
+        val detail = when (code) {
+            1 -> "parâmetros inválidos."
+            2 -> "o ESP32 perdeu amostras do sensor. Repita a captura."
+            3 -> "o sensor parou de enviar dados. Verifique a ligação e repita."
+            4 -> "falha de comunicação com o sensor. Repita a captura."
+            else -> null
+        }
+        return if (detail != null) "$base: $detail" else "$base."
     }
 
     private suspend fun writeCharacteristic(

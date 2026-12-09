@@ -32,6 +32,9 @@ bool Mpu6050::readAccelG(float &ax, float &ay, float &az) {
 bool Mpu6050::readMotion(float &ax, float &ay, float &az, float &gx, float &gy, float &gz) {
     readAccelG(ax, ay, az); gx = gy = gz = 0; return true;
 }
+bool Mpu6050::startFifo() { return true; }
+void Mpu6050::stopFifo() {}
+int Mpu6050::readFifo(RawMotion *, int) { return 0; }
 bool Mpu6050::setDlpfForSampleRate(uint16_t) { return true; }
 bool Mpu6050::restoreDefaultDlpf() { return true; }
 bool Mpu6050::writeRegister(uint8_t, uint8_t) { return true; }

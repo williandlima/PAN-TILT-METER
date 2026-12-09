@@ -109,7 +109,7 @@ object VibrationStatsCalculator {
      */
     fun analyzeAxis(
         readings: List<AngleReading>,
-        rateHz: Int,
+        rateHz: Double,
         axis: LimitAxis = LimitAxis.TILT,
     ): AxisAnalysis {
         require(readings.isNotEmpty()) { "Nenhuma amostra na captura." }
@@ -121,7 +121,7 @@ object VibrationStatsCalculator {
         val amplitudeDeg: Double?
 
         if (axis == LimitAxis.PAN) {
-            val (f, rateMagnitudes) = Fft.computeSpectrum(panRates(readings), rateHz.toDouble())
+            val (f, rateMagnitudes) = Fft.computeSpectrum(panRates(readings), rateHz)
             freqs = f
             peak = Fft.findDominantPeak(freqs, rateMagnitudes)
             magnitudes = Fft.rateSpectrumToAngle(freqs, rateMagnitudes)
@@ -129,7 +129,7 @@ object VibrationStatsCalculator {
                 ?.takeIf { it.freqHz > 0 }
                 ?.let { it.amplitudeDeg / (2.0 * PI * it.freqHz) }
         } else {
-            val (f, m) = Fft.computeSpectrum(axisValues(readings, axis), rateHz.toDouble())
+            val (f, m) = Fft.computeSpectrum(axisValues(readings, axis), rateHz)
             freqs = f
             magnitudes = m
             peak = Fft.findDominantPeak(freqs, magnitudes)

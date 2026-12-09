@@ -32,7 +32,7 @@ from data_source.simulated_source import SimulatedAngleSource
 from limits.history_export import export_session_csv, export_vibration_csv
 from limits.history_store import HistoryStore
 from limits.limit_tracker import PAN_AXIS, TILT_AXIS, LimitTracker
-from limits.vibration_stats import analyze_axis, has_pan_samples
+from limits.vibration_stats import analyze_axis, capture_rate_hz, has_pan_samples
 from report.acquisition import (
     ACQUISITION_DURATIONS_S,
     format_clock,
@@ -50,7 +50,7 @@ from ui.settings_dialog import (
     retention_label,
     save_display_steps,
 )
-from ui.vibration_dialog import VibrationConfigDialog, VibrationResultDialog
+from ui.vibration_dialog import VibrationConfigDialog, VibrationResultDialog, capture_header
 
 # Paleta Avibras Aeroco (fundo azul marinho + detalhes laranja). O logo é
 # opcional: se `assets/logo.<ext>` existir (png, jpg ou jpeg), é exibido no
@@ -1018,7 +1018,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Modo Vibração", "Esta fonte de dados não suporta captura de vibração.")
             return
 
-        dialog = VibrationConfigDialog(self)
+        fw = getattr(self._source, "firmware_version", None) or getattr(self._source, "vibration_firmware_model", None)
+        dialog = VibrationConfigDialog(self, fw)
         if dialog.exec_() != VibrationConfigDialog.Accepted:
             return
         duration_s, rate_hz = dialog.result_values()
@@ -1066,17 +1067,25 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Modo Vibração", "Nenhuma amostra foi capturada.")
             return
 
+        # Taxa REAL da captura (medida pelo firmware >= 1.7.0), e não a pedida:
+        # o firmware arredonda o pedido para 1000/N amostras/s e o relógio do
+        # sensor erra ~1% — usar a pedida deslocaria o espectro inteiro.
+        requested_hz = rate_hz
+        rate_hz = capture_rate_hz(readings, rate_hz)
         capture_id = self._history.save_vibration_capture(self._settings.mode, duration_s, rate_hz, readings)
         tilt = analyze_axis(readings, rate_hz, TILT_AXIS)
         # O eixo de azimute só existe na captura com firmware >= 1.3.0.
         pan = analyze_axis(readings, rate_hz, PAN_AXIS) if has_pan_samples(readings) else None
         self.statusBar().showMessage("Captura de vibração concluída.", 5000)
 
+        repeated = getattr(readings, "repeated_samples", 0)
+        measured = getattr(readings, "firmware_rate_measured", False)
         result_dialog = VibrationResultDialog(
             tilt.stats,
             pan.stats if pan else None,
             self,
             on_save_csv=lambda: self._save_vibration_csv(readings, rate_hz),
+            header=capture_header(tilt.stats, rate_hz, requested_hz, repeated, measured),
         )
         result_dialog.exec_()
         if not result_dialog.save_requested:
@@ -1089,7 +1098,11 @@ class MainWindow(QMainWindow):
         captures_by_id = {c.id: c for c in self._history.list_vibration_captures()}
         capture_info = captures_by_id.get(capture_id)
         try:
-            generate_vibration_report(path, capture_info, readings, tilt, pan)
+            generate_vibration_report(
+                path, capture_info, readings, tilt, pan,
+                rate_hz=rate_hz, requested_rate_hz=requested_hz, repeated_samples=repeated,
+                rate_measured=measured, firmware_version=getattr(self._source, "firmware_version", None),
+            )
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Erro ao gerar relatório", str(exc))
             return

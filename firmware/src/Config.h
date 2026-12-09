@@ -36,8 +36,8 @@ constexpr float ACCEL_MAX_PLAUSIBLE_G = 2.0f;
 // (major*10000 + minor*100 + patch) para caber num único registrador
 // Modbus/characteristic BLE de 16 bits (ex: "1.0.0" -> 10000).
 // ============================================================================
-constexpr char FIRMWARE_VERSION[] = "1.6.34";
-constexpr uint16_t FIRMWARE_VERSION_CODE = 10634;
+constexpr char FIRMWARE_VERSION[] = "1.7.1";
+constexpr uint16_t FIRMWARE_VERSION_CODE = 10701;
 
 // Memória permanente (NVS) e watchdog — ver main.cpp.
 constexpr char NVS_NAMESPACE[] = "inclinometro";
@@ -74,11 +74,26 @@ constexpr uint16_t REG_VIBRATION_RATE = 11;      // holding register: taxa de am
 constexpr uint16_t REG_VIBRATION_STATUS = 20;       // input register: 0=ocioso,1=capturando,2=pronto,3=erro
 constexpr uint16_t REG_VIBRATION_PROGRESS = 21;     // input register: percentual 0-100
 constexpr uint16_t REG_VIBRATION_SAMPLE_COUNT = 22; // input register: total de amostras (quando pronto)
+// 1.7.0 (valem quando pronto): taxa REAL da captura em mHz (uint32: 23 = parte
+// alta, 24 = parte baixa), medida contra o cristal do ESP32 — o relógio da
+// FIFO é o oscilador interno do MPU6050, que erra ~1%, e o app calcula todas
+// as frequências do espectro a partir desta taxa. 25 = amostras repetidas
+// (quadro de lixo na FIFO, substituído pelo anterior); 26 = código do erro
+// quando status = 3 (VibrationCapture::Error); 27 = canais disponíveis
+// (bit 0 tilt acelerômetro, bit 1 pan, bit 2 giro do tilt).
+constexpr uint16_t REG_VIBRATION_RATE_MHZ_HI = 23;
+constexpr uint16_t REG_VIBRATION_RATE_MHZ_LO = 24;
+constexpr uint16_t REG_VIBRATION_REPEATED = 25;
+constexpr uint16_t REG_VIBRATION_ERROR = 26;
+constexpr uint16_t REG_VIBRATION_CHANNELS = 27;
 
 constexpr uint16_t REG_VIBRATION_CURSOR = 30;       // holding register: índice inicial do bloco a ler (vale para os dois eixos)
 constexpr uint16_t REG_VIBRATION_BLOCK_START = 31;  // input register: início do bloco de amostras de TILT
 constexpr uint16_t VIBRATION_BLOCK_SIZE = 32;       // amostras por bloco de leitura
 constexpr uint16_t REG_VIBRATION_PAN_BLOCK_START = 70;  // input register: início do bloco de amostras de PAN (taxa * PAN_RATE_SCALE)
+// 1.7.0: bloco do GIRO DO TILT (velocidade angular em torno do eixo do tilt,
+// graus/s * PAN_RATE_SCALE), mesmo cursor.
+constexpr uint16_t REG_VIBRATION_TILT_RATE_BLOCK_START = 110;
 
 // ============================================================================
 // Parâmetros BLE — devem bater com python-app/data_source/ble_source.py e
@@ -122,6 +137,10 @@ constexpr char CHAR_RESET_PEAKS_UUID[] = "6e6e000b-3c17-4a2e-8f4b-1a2b3c4d5e6f";
 // reconfigurações do MPU6050 (v1.6.5). Versões anteriores mandam menos bytes. Ver PanSensor::Diagnostics e
 // python-app/tools/diagnostico_pan.py. Os apps não usam.
 constexpr char CHAR_PAN_DIAGNOSTICS_UUID[] = "6e6e000d-3c17-4a2e-8f4b-1a2b3c4d5e6f";
+// Dados de vibração do GIRO DO TILT (1.7.0): velocidade angular em torno do
+// eixo do tilt, graus/s * PAN_RATE_SCALE, mesmo formato de pacote das outras
+// duas. Aditiva como a de pan: app antigo não a assina e não muda nada.
+constexpr char CHAR_VIBRATION_TILT_RATE_DATA_UUID[] = "6e6e000e-3c17-4a2e-8f4b-1a2b3c4d5e6f";
 // Extremos do peak-hold, num pacote só de 8 bytes (int16 LE, x ANGLE_SCALE):
 // tiltMin, tiltMax, panMin, panMax. Os quatro juntos numa characteristic
 // porque são sempre lidos juntos e mudam devagar — e, como sempre, aditivo:
@@ -349,15 +368,26 @@ constexpr float ANGLE_FILTER_DERIV_CUTOFF_HZ = 0.3f;
 constexpr float ANGLE_PEAK_CUTOFF_HZ = 3.0f;
 constexpr uint8_t ANGLE_PEAK_PERSIST_SAMPLES = 10;  // 10 amostras a 100 Hz = 100 ms
 
-constexpr uint16_t VIBRATION_MAX_SAMPLES = 6000;  // limite de memória do buffer de captura
+// Amostras por canal da captura de vibração (limite de RAM: 3 canais int16 =
+// 60 KB). 10 s a 1000 amostras/s, 20 s a 500. Era 6000 em 2 canais até a
+// 1.6.34.
+constexpr uint16_t VIBRATION_MAX_SAMPLES = 10000;
 
-// Taxa máxima aceita numa captura de vibração. O limite real é o barramento
-// I2C: cada amostra faz duas transações de 14 bytes (tilt e pan), que a
-// 400kHz custam ~0,7ms somadas — em 500 amostras/s (2ms de período) a
-// ocupação fica em torno de 35%, com folga para o resto do loop (Modbus,
-// BLE). Acima disso o loop não fecha o período de forma confiável e as
-// amostras sairiam com espaçamento irregular, o que distorceria o espectro.
-constexpr uint16_t VIBRATION_MAX_RATE_HZ = 500;
+// Taxa máxima da captura de vibração (1.7.0; era 500). Desde a 1.7.0 quem
+// amostra é a FIFO do MPU6050, a 1 kHz pelo relógio do próprio chip (ver
+// Mpu6050::startFifo); as taxas menores saem de 1 a cada N amostras
+// (N = 1000 / taxa, arredondado): 1000, 500, 333, 250, 200, 167, 143, 125,
+// 111, 100 ... 50 ... amostras/s. A taxa real é medida e informada ao app.
+constexpr uint16_t VIBRATION_MAX_RATE_HZ = 1000;
+
+// Sem nenhuma amostra nova na FIFO por este tempo, a captura é abortada com
+// erro (MPU6050 reiniciado no meio da captura volta com a FIFO desligada).
+constexpr uint32_t VIBRATION_STALL_TIMEOUT_US = 100000;
+
+// Pan durante a captura do Modo Vibração (1.7.1, ver PanSensor::
+// setCaptureHold): se andou menos que isto entre o início e o fim da
+// captura, o eixo estava parado e o acumulado é descontado.
+constexpr float PAN_CAPTURE_STILL_DEG = 0.3f;
 
 // ============================================================================
 // Eixo de azimute (pan) — medido pelo GIROSCÓPIO do MPU6050 (ver PanSensor.h).

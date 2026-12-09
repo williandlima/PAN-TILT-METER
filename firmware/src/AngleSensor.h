@@ -78,6 +78,16 @@ public:
     // objetivo.
     float readRelativeAngleDeg();
 
+    // Modo Vibração 1.7.0: converte UMA amostra crua da FIFO do MPU6050 no
+    // ângulo de tilt relativo à calibração (acelerômetro, mesma conta de
+    // readRelativeAngleDeg) e na velocidade angular em torno do eixo do tilt
+    // (giroscópio, mesma projeção da fusão), no mesmo sentido do ângulo.
+    // const: não mexe no filtro, na fusão nem nos extremos da leitura
+    // contínua. `rateOk` = false se a vertical estiver quase no eixo X (o
+    // eixo do tilt não é definido ali).
+    void vibrationSample(float ax, float ay, float az, float gx, float gy, float gz,
+                         float &angleDeg, float &rateDps, bool &rateOk) const;
+
     // Extremos acumulados desde o último reset/calibração, já relativos à
     // calibração e clampados à faixa — o valor que os apps mostram como
     // mín/máx e que entra no relatório. Só fazem sentido se hasPeaks(); antes

@@ -48,6 +48,19 @@ pico dominante. Não é redundância: o passo 6 supõe piso de ruído plano, e o
 ruído do giroscópio só é branco na taxa — no ângulo integrado ele vira
 passeio aleatório (1/f²) e a detecção acusaria pico em ruído puro. Ver
 `analyze_axis`.
+
+Desde o firmware 1.7.0 o **tilt** também tem o giroscópio (`tilt_rate_dps`),
+e o ângulo analisado passa a ser a fusão dos dois (`fuse_tilt`): o
+acelerômetro não distingue inclinação de aceleração lateral — num mastro que
+balança, a ponta translada além de girar, e a aceleração dessa translação
+aparece como inclinação falsa (a 2 Hz, num mastro de 10 m, maior que a
+rotação verdadeira). O giro só vê rotação; o acelerômetro fica com a parte
+lenta e com a referência ao zero calibrado. A diferença entre os dois é
+reportada como "aceleração lateral" (`lateral_accel_rms_mg`).
+
+Além do pico dominante, cada eixo traz os até 3 maiores picos confiáveis
+(`peaks`), o RMS por faixa de frequência (`bands`, por Parseval) e o RMS da
+velocidade angular — o que a taxa de 1000 amostras/s passou a permitir ver.
 """
 from __future__ import annotations
 
@@ -82,6 +95,23 @@ _SNR_FLOOR_DB = 6.0
 _NOISE_WINDOW_DIVISOR = 16
 _NOISE_WINDOW_MIN_BINS = 16
 
+# Frequência de cruzamento da fusão giro + acelerômetro do tilt (ver
+# `fuse_tilt`): abaixo dela vale o acelerômetro, acima o giro. Baixa o
+# bastante para o balanço de mastro (1-5 Hz) e qualquer vibração ficarem
+# inteiros com o giro (a 1 Hz o acelerômetro pesa menos de 1%), alta o
+# bastante para o desvio residual do giro em poucos segundos não aparecer.
+FUSION_CROSSOVER_HZ = 0.3
+
+# Faixas do RMS por frequência (Hz). A última vai até Nyquist; faixas acima
+# de Nyquist não aparecem.
+BAND_EDGES_HZ = (0.0, 1.0, 5.0, 20.0, 100.0)
+
+# Quantos picos confiáveis listar por eixo, e a largura (em resoluções reais
+# de frequência, 1/duração) apagada em volta de cada pico já encontrado antes
+# de procurar o próximo — o lóbulo principal da janela de Hann tem ±2.
+MAX_PEAKS = 3
+_PEAK_EXCLUSION_RESOLUTIONS = 3.0
+
 
 @dataclass(frozen=True)
 class VibrationStats:
@@ -96,6 +126,22 @@ class VibrationStats:
     dominant_freq_hz: float | None = None
     dominant_amplitude_deg: float | None = None
     dominant_snr_db: float | None = None
+    # 1.7.0 (firmware) / 2.5.0 (app):
+    # RMS da velocidade angular (°/s), da série já sem a média; None se o
+    # eixo não tem giro (tilt de firmware antigo).
+    rate_rms_dps: float | None = None
+    # Até MAX_PEAKS picos confiáveis, do maior para o menor (o 1º é o
+    # dominante).
+    peaks: tuple["DominantPeak", ...] = ()
+    # (início Hz, fim Hz, RMS °) por faixa — ver BAND_EDGES_HZ.
+    bands: tuple[tuple[float, float, float], ...] = ()
+    # Só no tilt com giro: RMS da diferença acelerômetro - fusão, convertida
+    # em aceleração lateral (mg). Inclui o ruído do acelerômetro (~5 mg RMS
+    # na banda de 184 Hz).
+    lateral_accel_rms_mg: float | None = None
+    # Como o ângulo foi obtido: "giroscópio + acelerômetro", "acelerômetro"
+    # ou "giroscópio".
+    method: str = ""
 
 
 @dataclass(frozen=True)
@@ -103,6 +149,111 @@ class DominantPeak:
     freq_hz: float
     amplitude_deg: float
     snr_db: float
+
+
+def capture_rate_hz(readings: list["AngleReading"], fallback: float = 0.0) -> float:
+    """Taxa REAL de uma captura, a partir dos instantes das amostras (que as
+    fontes de dados montam com a taxa medida pelo firmware >= 1.7.0). Usar
+    esta, e nunca a taxa pedida no diálogo: o firmware arredonda o pedido
+    para 1000/N amostras/s, e o relógio do sensor erra ~1%."""
+    rate = getattr(readings, "rate_hz", 0.0) or 0.0
+    if rate > 0:
+        return float(rate)
+    if len(readings) > 1:
+        span = readings[-1].timestamp - readings[0].timestamp
+        if span > 0:
+            return (len(readings) - 1) / span
+    return float(fallback)
+
+
+def dlpf_bandwidth_hz(rate_hz: float, legacy: bool = False) -> float:
+    """Banda do filtro interno do MPU6050 durante a captura (espelha
+    Mpu6050::setDlpfForSampleRate do firmware 1.7.0): o que vibra acima dela
+    chega atenuado. O firmware escolhe pela taxa NOMINAL 1000/N; aqui chega a
+    taxa REAL medida (o relógio do sensor erra ~1%), então ela é levada de
+    volta à nominal antes de comparar — 100/s medidos como 99,4 Hz davam o
+    filtro de 10 Hz em vez de 21 (revisão).
+
+    `legacy`: captura de firmware anterior à 1.7.0 (sem taxa medida), que
+    usava 21 Hz abaixo de 200/s, 44 até 400/s e 94 acima."""
+    if legacy:
+        return 94.0 if rate_hz >= 400 else 44.0 if rate_hz >= 200 else 21.0
+    if rate_hz <= 0:
+        return 5.0
+    nominal = 1000.0 / max(1, round(1000.0 / rate_hz))
+    if nominal >= 1000:
+        return 184.0
+    if nominal >= 400:
+        return 94.0
+    if nominal >= 200:
+        return 44.0
+    if nominal >= 100:
+        return 21.0
+    if nominal >= 50:
+        return 10.0
+    return 5.0
+
+
+def fuse_tilt(
+    accel_deg: list[float], rate_dps: list[float], rate_hz: float, crossover_hz: float = FUSION_CROSSOVER_HZ
+) -> list[float]:
+    """Ângulo de tilt pela fusão acelerômetro + giroscópio, em fase zero.
+
+    `g` = integral do giro (sem a média, que é o bias); `d` = acelerômetro -
+    `g`. O resultado é `g + LP(d)`: as frequências baixas vêm do
+    acelerômetro (inclusive a média, relativa ao zero calibrado), as altas do
+    giro, e a soma dos pesos é exatamente 1 em toda frequência (filtro
+    complementar). O passa-baixa é aplicado pela FFT, com resposta real
+    1/(1+(f/fc)^4) — sem atraso de fase, o que um filtro em tempo real não
+    consegue —, sobre o sinal espelhado, para a emenda da FFT não criar um
+    degrau.
+    """
+    a = np.asarray(accel_deg, dtype=float)
+    n = len(a)
+    if n < 2:
+        return [float(v) for v in a]
+    w = np.asarray(rate_dps, dtype=float)
+    dt = 1.0 / rate_hz
+    w0 = w - w.mean()
+    g = np.concatenate(([0.0], np.cumsum((w0[:-1] + w0[1:]) * 0.5 * dt)))
+    d = a - g
+    ext = np.concatenate((d, d[::-1]))
+    f = np.fft.rfftfreq(len(ext), d=dt)
+    h = 1.0 / (1.0 + (f / crossover_hz) ** 4)
+    lp = np.fft.irfft(np.fft.rfft(ext) * h, n=len(ext))[:n]
+    return [float(v) for v in g + lp]
+
+
+def band_rms(values: np.ndarray, rate_hz: float, edges: tuple[float, ...] = BAND_EDGES_HZ) -> tuple[tuple[float, float, float], ...]:
+    """RMS da série (sem a tendência linear) em cada faixa de frequência, por
+    Parseval sobre a FFT com janela de Hann normalizada pela ENERGIA da
+    janela: a soma dos quadrados das faixas fica igual à variância (para um
+    sinal estacionário). Sem janela, um tom que não fecha um número inteiro
+    de ciclos na captura vaza para as faixas vizinhas (medido: 18% de um tom
+    de 1,3 Hz numa captura de 5 s aparecia abaixo de 1 Hz); com Hann o
+    vazamento fica a ±2 bins do tom."""
+    n = len(values)
+    if n < 4:
+        return ()
+    x = np.arange(n, dtype=float)
+    slope, intercept = np.polyfit(x, values, 1)
+    detrended = values - (slope * x + intercept)
+    window = np.hanning(n)
+    spec = np.fft.rfft(detrended * window)
+    freqs = np.fft.rfftfreq(n, d=1.0 / rate_hz)
+    power = np.abs(spec) ** 2 / (n * float(np.sum(window ** 2)))
+    power[1:] *= 2.0
+    if n % 2 == 0:
+        power[-1] /= 2.0  # o bin de Nyquist não tem par
+    nyquist = rate_hz / 2.0
+    bounds = [e for e in edges if e < nyquist] + [nyquist]
+    out = []
+    for lo, hi in zip(bounds[:-1], bounds[1:]):
+        upper = (freqs <= hi) if hi >= nyquist else (freqs < hi)
+        lower = (freqs >= lo) if lo > 0 else (freqs > 0)  # DC fora: é a média
+        mask = lower & upper
+        out.append((float(lo), float(hi), float(math.sqrt(power[mask].sum()))))
+    return tuple(out)
 
 
 def pan_rates_to_angles(rates_dps: list[float], rate_hz: float) -> list[float]:
@@ -339,6 +490,110 @@ def find_dominant_peak(
     return DominantPeak(freq_hz=peak_freq, amplitude_deg=peak_amp, snr_db=snr_db)
 
 
+def _whitened_tilt_rate_spectrum(
+    readings: list["AngleReading"], freqs: np.ndarray, angle_mags: np.ndarray, rate_hz: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Espectro de detecção do tilt com giro, com piso de ruído PLANO.
+
+    No ângulo fundido o ruído é a soma de duas partes: o do acelerômetro
+    (branco no ângulo) que passa pelo passa-baixa da fusão, e o do giro
+    (branco na taxa) que passa pelo passa-alta. Na escala de taxa (ângulo ×
+    2πf) isso deixa uma corcova em volta da frequência de cruzamento, que a
+    detecção apontava como pico em ruído puro (5 em 30 capturas, todas entre
+    0,18 e 0,30 Hz). Aqui o espectro da taxa é dividido pela forma esperada
+    desse ruído, medida na própria captura (mediana de cada sensor numa faixa
+    onde ele domina), e reescalado ao nível do giro.
+
+    Devolve (espectro de detecção, forma do ruído): a amplitude de um pico
+    achado no espectro de detecção, multiplicada pela forma naquela
+    frequência, volta à escala da taxa.
+    """
+    rate_mags = angle_mags * 2.0 * np.pi * freqs
+    accel = np.array([r.tilt_accel_deg for r in readings], dtype=float)
+    _, accel_mags = _spectrum(accel, rate_hz)
+    nyquist = rate_hz / 2.0
+    band = (freqs >= min(5.0, 0.1 * nyquist)) & (freqs <= 0.4 * nyquist)
+    if band.sum() < 8:
+        return rate_mags, np.ones_like(freqs)
+    gyro_level = float(np.median(rate_mags[band]))          # °/s, plano
+    accel_level = float(np.median(accel_mags[band]))        # °, plano
+    if gyro_level <= 0 or accel_level <= 0:
+        return rate_mags, np.ones_like(freqs)
+    h = 1.0 / (1.0 + (freqs / FUSION_CROSSOVER_HZ) ** 4)
+    expected = np.sqrt((h * accel_level * 2.0 * np.pi * freqs) ** 2 + ((1.0 - h) * gyro_level) ** 2)
+    shape = np.where(expected > 0, expected / gyro_level, 1.0)
+    shape = np.maximum(shape, 1e-6)
+    return rate_mags / shape, shape
+
+
+def _refine_peak(freqs: np.ndarray, mags: np.ndarray, f0: float, half_hz: float, snr_db: float) -> DominantPeak:
+    """Vértice do pico de `mags` mais perto de `f0` (máximo local dentro de
+    ±half_hz, depois a mesma interpolação parabólica em dB de
+    `find_dominant_peak`)."""
+    lo = int(np.searchsorted(freqs, f0 - half_hz))
+    hi = int(np.searchsorted(freqs, f0 + half_hz, side="right"))
+    lo, hi = max(lo, 1), min(hi, len(mags) - 1)
+    if hi <= lo:
+        idx = int(np.argmin(np.abs(freqs - f0)))
+    else:
+        idx = lo + int(np.argmax(mags[lo:hi]))
+    freq, amp = float(freqs[idx]), float(mags[idx])
+    if 0 < idx < len(mags) - 1:
+        a, b, c = (20.0 * math.log10(max(float(mags[i]), 1e-12)) for i in (idx - 1, idx, idx + 1))
+        denom = a - 2 * b + c
+        if denom != 0:
+            p = max(-1.0, min(1.0, 0.5 * (a - c) / denom))
+            freq = float(freqs[idx] + p * (freqs[1] - freqs[0]))
+            amp = float(10.0 ** ((b - 0.25 * (a - c) * p) / 20.0))
+    return DominantPeak(freq_hz=freq, amplitude_deg=amp, snr_db=snr_db)
+
+
+def has_tilt_gyro(readings: list["AngleReading"]) -> bool:
+    """True se a captura tem o giro do tilt (firmware >= 1.7.0) em todas as
+    amostras — aí `angle_deg` é a fusão giro + acelerômetro."""
+    return bool(readings) and all(getattr(r, "tilt_rate_dps", None) is not None for r in readings)
+
+
+def find_peaks(
+    freqs: np.ndarray, magnitudes: np.ndarray, resolution_hz: float, max_peaks: int = 2 * MAX_PEAKS
+) -> list[DominantPeak]:
+    """Picos confiáveis do espectro, na ordem em que foram achados (do maior
+    para o menor neste espectro): acha o dominante, apaga o lóbulo dele
+    (± _PEAK_EXCLUSION_RESOLUTIONS resoluções reais) e procura de novo, cada
+    um com o mesmo teste de SNR de `find_dominant_peak`, com o limiar do
+    espectro inteiro (fixado na primeira busca, para os picos seguintes não
+    ficarem mais fáceis).
+
+    Dois filtros contra pico falso, que só aparecem com o piso de ruído baixo
+    do giro: o candidato tem de ser máximo LOCAL no espectro original (a
+    encosta do lóbulo de um pico forte, logo depois da faixa apagada, sobe em
+    direção a ela e não é pico), e ter pelo menos 1% (-40 dB) do maior.
+    """
+    original = np.asarray(magnitudes, dtype=float)
+    work = original.copy()
+    start_idx = int(np.searchsorted(freqs, MIN_PEAK_FREQ_HZ))
+    if start_idx >= len(work) - 1:
+        return []
+    min_snr_db = _min_snr_db_for_bins(max(len(work) - start_idx, 2))
+    filler = float(np.median(work[start_idx:]))
+    half = _PEAK_EXCLUSION_RESOLUTIONS * resolution_hz
+    peaks: list[DominantPeak] = []
+    for _ in range(4 * max_peaks):
+        if len(peaks) >= max_peaks:
+            break
+        peak = find_dominant_peak(freqs, work, min_snr_db=min_snr_db)
+        if peak is None:
+            break
+        work[(freqs >= peak.freq_hz - half) & (freqs <= peak.freq_hz + half)] = filler
+        idx = int(np.argmin(np.abs(freqs - peak.freq_hz)))
+        lo, hi = max(0, idx - 2), min(len(original), idx + 3)
+        local_max = original[idx] >= original[lo:hi].max() * 0.999
+        strong = not peaks or peak.amplitude_deg >= 0.01 * peaks[0].amplitude_deg
+        if local_max and strong:
+            peaks.append(peak)
+    return peaks
+
+
 @dataclass(frozen=True)
 class AxisAnalysis:
     """Resultado completo da análise de vibração de um eixo."""
@@ -352,46 +607,84 @@ class AxisAnalysis:
 def analyze_axis(
     readings: list["AngleReading"], rate_hz: float, axis: str = TILT_AXIS
 ) -> AxisAnalysis:
-    """Roda o pipeline inteiro (estatísticas + espectro + pico dominante) num
+    """Roda o pipeline inteiro (estatísticas + espectro + picos + faixas) num
     eixo de uma captura.
 
-    A diferença entre os eixos está em QUAL espectro alimenta a detecção do
-    pico. `find_dominant_peak` compara o pico com a mediana do espectro, o
-    que só é justo se o piso de ruído for plano:
+    A diferença entre os eixos está em QUAL espectro alimenta a detecção dos
+    picos. `find_dominant_peak` compara o pico com a mediana do espectro em
+    volta, o que só é justo se o piso de ruído for plano:
 
-    - **tilt**: o ruído do acelerômetro já é branco no ângulo, então o
-      espectro do ângulo serve direto;
-    - **azimute**: o ruído do giroscópio é branco na TAXA. O espectro do
-      ângulo (que é a integral) tem ruído de passeio aleatório, caindo com
-      1/f² — nele a mediana global fica dominada pelas frequências altas e
-      qualquer bin de baixa frequência vira um "pico" enorme. Medido em
-      teste: ruído puro era apontado como frequência dominante em 100% das
-      tentativas. Por isso a detecção roda no espectro da taxa, e só a
-      amplitude do pico encontrado é convertida para graus.
+    - **tilt só com acelerômetro** (firmware < 1.7.0): o ruído do
+      acelerômetro já é branco no ângulo, então o espectro do ângulo serve
+      direto;
+    - **azimute**, e **tilt com giro** (fusão, firmware >= 1.7.0): o ruído
+      do giroscópio é branco na TAXA. O espectro do ângulo (a integral) tem
+      ruído caindo com 1/f — nele qualquer bin de baixa frequência vira um
+      "pico". Por isso a detecção roda no espectro da taxa (ângulo × 2πf), e
+      só a amplitude do pico encontrado volta para graus. Medido em teste:
+      sem isso, ruído puro era apontado como frequência dominante em 100% das
+      tentativas.
 
-    O espectro devolvido para os gráficos é sempre em graus, nos dois casos.
+    O espectro devolvido para os gráficos é sempre em graus.
     """
     stats = compute_stats(readings, axis)
+    gyro_tilt = axis != PAN_AXIS and has_tilt_gyro(readings)
 
+    noise_shape = None
     if axis == PAN_AXIS:
-        freqs, rate_magnitudes = _spectrum(_pan_rates(readings), rate_hz)
-        peak = find_dominant_peak(freqs, rate_magnitudes)
+        rates = _pan_rates(readings)
+        freqs, rate_magnitudes = _spectrum(rates, rate_hz)
         magnitudes = _rate_spectrum_to_angle(freqs, rate_magnitudes)
-        amplitude_deg = (
-            peak.amplitude_deg / (2.0 * math.pi * peak.freq_hz)
-            if peak is not None and peak.freq_hz > 0
-            else None
-        )
+        method = "giroscópio"
     else:
         freqs, magnitudes = _spectrum(_axis_values(readings, axis), rate_hz)
-        peak = find_dominant_peak(freqs, magnitudes)
-        amplitude_deg = peak.amplitude_deg if peak is not None else None
+        if gyro_tilt:
+            rates = np.array([r.tilt_rate_dps for r in readings], dtype=float)
+            rate_magnitudes, noise_shape = _whitened_tilt_rate_spectrum(readings, freqs, magnitudes, rate_hz)
+            method = "giroscópio + acelerômetro"
+        else:
+            rates = None
+            rate_magnitudes = None
+            method = "acelerômetro"
 
-    if peak is not None and amplitude_deg is not None:
+    resolution = rate_hz / len(readings) if readings else 0.0
+    if rate_magnitudes is not None:
+        # A detecção (e o teste de SNR) roda no espectro de taxa; a frequência
+        # e a amplitude finais saem do espectro do ÂNGULO em volta do pico. Na
+        # escala de taxa o peso 2πf (e a forma do ruído do tilt) inclina o
+        # lóbulo e puxa o vértice: um tom de 0,5 Hz saía em 0,54 Hz.
+        found = [
+            _refine_peak(freqs, magnitudes, p.freq_hz, 1.5 * resolution, p.snr_db)
+            for p in find_peaks(freqs, rate_magnitudes, resolution)
+            if p.freq_hz > 0
+        ]
+    else:
+        found = find_peaks(freqs, magnitudes, resolution)
+    # "Dominante" = a maior AMPLITUDE ANGULAR. Na detecção pela taxa a ordem
+    # é a da velocidade (que pesa mais as frequências altas), então reordena.
+    peaks = tuple(sorted(found, key=lambda p: p.amplitude_deg, reverse=True)[:MAX_PEAKS])
+
+    values = _axis_values(readings, axis)
+    lateral = None
+    if gyro_tilt:
+        accel = np.array([r.tilt_accel_deg for r in readings], dtype=float)
+        diff_mg = 1000.0 * np.sin(np.radians(accel - values))
+        diff_mg = diff_mg - diff_mg.mean()
+        lateral = float(np.sqrt(np.mean(diff_mg ** 2)))
+
+    stats = dataclasses.replace(
+        stats,
+        rate_rms_dps=float(np.std(rates)) if rates is not None else None,
+        peaks=peaks,
+        bands=band_rms(values, rate_hz),
+        lateral_accel_rms_mg=lateral,
+        method=method,
+    )
+    if peaks:
         stats = dataclasses.replace(
             stats,
-            dominant_freq_hz=peak.freq_hz,
-            dominant_amplitude_deg=amplitude_deg,
-            dominant_snr_db=peak.snr_db,
+            dominant_freq_hz=peaks[0].freq_hz,
+            dominant_amplitude_deg=peaks[0].amplitude_deg,
+            dominant_snr_db=peaks[0].snr_db,
         )
     return AxisAnalysis(axis=axis, stats=stats, freqs=freqs, magnitudes=magnitudes)

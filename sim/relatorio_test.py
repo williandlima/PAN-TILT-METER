@@ -354,9 +354,69 @@ try:
     check("CSV de vibração: integral pura da taxa (sem tirar tendência)", abs(float(dados[-1].split(";")[4].replace(",", ".")) - 10.0) < 0.01,
           dados[-1])
     check("CSV de vibração: cabeçalho com taxa e firmware",
-          linhas[1].startswith("# taxa: 100,0 Hz; amostras: 100") and "firmware: 1.6.32" in linhas[2], linhas[1])
+          linhas[1].startswith("# taxa: 100,000 Hz; amostras: 100") and "firmware: 1.6.32" in linhas[2], linhas[1])
 except Exception as exc:  # noqa: BLE001
     check("CSV de vibração", False, repr(exc))
+
+# Firmware 1.7.0: giro do tilt. O CSV ganha o tilt só do acelerômetro e a
+# taxa do giro; o PDF ganha picos, faixas e a aceleração lateral; o histórico
+# guarda os dois campos novos.
+try:
+    import math
+    from data_source.base import build_vibration_readings
+    from limits.history_export import export_vibration_csv
+    from limits.history_store import HistoryStore
+    from limits.vibration_stats import analyze_axis
+
+    fs = 1000.0
+    ts = [i / fs for i in range(5000)]
+    true = [0.4 * math.sin(2 * math.pi * 2.0 * t) for t in ts]
+    acc = [round(v + 0.3 * math.sin(2 * math.pi * 15.0 * t), 2) for v, t in zip(true, ts)]
+    rate = [round(0.4 * 2 * math.pi * 2.0 * math.cos(2 * math.pi * 2.0 * t) + 0.8, 2) for t in ts]
+    pan = [round(1.0 * math.cos(2 * math.pi * 7.0 * t), 2) for t in ts]
+    g = build_vibration_readings(acc, pan, fs, T0, tilt_rates_dps=rate, requested_rate_hz=1000, rate_measured=True)
+    gpath = os.path.join(TMP, "captura_giro.csv")
+    export_vibration_csv(gpath, g, fs, "firmware: 1.7.0")
+    gl = [l for l in open(gpath, encoding="utf-8-sig").read().splitlines() if not l.startswith("#")]
+    check("CSV de vibração com giro: colunas do acelerômetro e do giro",
+          gl[0] == "amostra;t_s;tilt_graus;tilt_acel_graus;tilt_giro_graus_s;pan_taxa_graus_s;pan_integrado_graus",
+          gl[0])
+    tilt_a, pan_a = analyze_axis(g, fs, TILT_AXIS), analyze_axis(g, fs, PAN_AXIS)
+    st = tilt_a.stats
+    check("análise: fusão acha 2 Hz/0,4° e ignora a translação de 15 Hz",
+          st.method == "giroscópio + acelerômetro" and abs(st.dominant_freq_hz - 2.0) < 0.05
+          and abs(st.dominant_amplitude_deg - 0.4) < 0.02
+          and not any(abs(p.freq_hz - 15) < 0.5 and p.amplitude_deg > 0.03 for p in st.peaks),
+          f"{[(round(p.freq_hz, 2), round(p.amplitude_deg, 3)) for p in st.peaks]}")
+    check("análise: RMS por faixa soma a variância (Parseval)",
+          abs(math.sqrt(sum(b[2] ** 2 for b in st.bands)) - st.std_dev_deg) < 0.01 * st.std_dev_deg + 1e-4,
+          f"{math.sqrt(sum(b[2] ** 2 for b in st.bands)):.4f} x {st.std_dev_deg:.4f}")
+    check("análise: aceleração lateral ~ 0,3° a 15 Hz = 5,2 mg de amplitude (3,7 mg RMS)",
+          st.lateral_accel_rms_mg is not None and 3.0 < st.lateral_accel_rms_mg < 4.5, f"{st.lateral_accel_rms_mg}")
+    gp = os.path.join(TMP, "vibracao_giro.pdf")
+    generate_vibration_report(gp, None, g, tilt_a, pan_a, rate_hz=fs, requested_rate_hz=1000,
+                              rate_measured=True, firmware_version="1.7.0")
+    gt = pdf_text(gp)
+    check("relatório de vibração com giro: picos, faixas, método e aceleração lateral",
+          os.path.getsize(gp) > 1000 and (gt is None or all(k in gt for k in (
+              "giroscópio + acelerômetro", "Aceleração lateral", "RMS 1–5 Hz", "medida no ESP32", "Resolução de frequência"))),
+          "" if gt is None else gt[:0])
+    hs = HistoryStore(":memory:")
+    cid = hs.save_vibration_capture("ble", 5, fs, g)
+    back = hs.get_vibration_samples(cid)
+    from limits.vibration_stats import dlpf_bandwidth_hz
+    from ui.vibration_dialog import firmware_supports_1khz
+    check("filtro do sensor: taxa nominal (99,4 Hz medidos = 100/s -> 21 Hz) e tabela antiga sem taxa medida",
+          dlpf_bandwidth_hz(99.4) == 21.0 and dlpf_bandwidth_hz(1006.9) == 184.0
+          and dlpf_bandwidth_hz(50.0, legacy=True) == 21.0 and dlpf_bandwidth_hz(500.0, legacy=True) == 94.0)
+    check("versão de firmware desconhecida conta como antiga (até 500/s)",
+          not firmware_supports_1khz(None) and not firmware_supports_1khz("?")
+          and firmware_supports_1khz("1.7.1") and not firmware_supports_1khz("1.6.34"))
+    check("histórico guarda o giro do tilt e o ângulo do acelerômetro",
+          back[10].tilt_rate_dps == g[10].tilt_rate_dps and back[10].tilt_accel_deg == g[10].tilt_accel_deg)
+except Exception as exc:  # noqa: BLE001
+    import traceback; traceback.print_exc()
+    check("captura com giro do tilt (1.7.0)", False, repr(exc))
 
 # ---------------------------------------------------------------------------
 print("=== janela principal: aquisição com tempo programado (Qt offscreen) ===")

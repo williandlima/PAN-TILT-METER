@@ -40,6 +40,19 @@ float PanSensor::readInstantRateDps() {
     return _lastRateDps;
 }
 
+float PanSensor::vibrationRateDps(float ax, float ay, float az, float gx, float gy, float gz) const {
+    // Mesma vertical de sampleMotion() e mesma conta de readInstantRateDps().
+    ay = (ay - TILT_ACCEL_OFFSET_Y_G) / TILT_ACCEL_GAIN_Y;
+    az = az - TILT_ACCEL_OFFSET_Z_G;
+    const float n = sqrtf(ax * ax + ay * ay + az * az);
+    if (n < 1e-3f) {
+        return 0.0f;
+    }
+    const Vec3 up{ax / n, ay / n, az / n};
+    const float rate = panRateDps(Vec3{gx, gy, gz}, up);
+    return rate * panScale(up, rate);
+}
+
 namespace {
 // Mediana de n <= 5 valores (média dos dois centrais se n for par).
 float medianOf(const float *v, int n) {
@@ -117,6 +130,16 @@ void PanSensor::update() {
         _failedAttempt = true;
         _lastAttemptMs = now;
         return;  // falha de I2C: preserva o estado em vez de corrompê-lo
+    }
+    if (_captureHold) {
+        // Captura do Modo Vibração: quem integra é addCaptureDeltaDeg, com as
+        // amostras da FIFO. Aqui só o relógio anda (sem buraco depois).
+        _failedAttempt = false;
+        _hasLastSample = true;
+        _lastSampleMs = now;
+        _lastGyro = gyro;
+        _lastUp = up;
+        return;
     }
     // TRANCO (1.6.33, ver PAN_SHOCK_*): a placa balançando numa ressonância
     // mecânica (partida e parada do motor de passo do PTU) dá saltos grandes
@@ -339,6 +362,66 @@ void PanSensor::update() {
     // varredura do motor a 20-30°/s atravessa vários graus entre duas leituras
     // do app. Ver minPanDeg() em PanSensor.h.
     _peaks.push(readPanDeg());
+}
+
+void PanSensor::setCaptureHold(bool on) {
+    if (on == _captureHold) {
+        return;
+    }
+    _captureHold = on;
+    if (on) {
+        _heldDeltaDeg = 0.0f;
+        _heldHasPeaks = false;
+        return;
+    }
+    // Eixo parado durante a captura: o que se acumulou é resíduo (bias,
+    // vibração), não giro — descontado, como o ZUPT faria, e os extremos
+    // dessa captura não entram no mín/máx (o eixo não se moveu). Movimento
+    // mantido: os extremos vistos entram.
+    if (fabsf(_heldDeltaDeg) < PAN_CAPTURE_STILL_DEG) {
+        _panDeg -= _heldDeltaDeg;
+        clampIntegrator();
+    } else if (_heldHasPeaks) {
+        _peaks.push(_heldMinDeg);
+        _peaks.push(_heldMaxDeg);
+    }
+    _heldHasPeaks = false;
+    _heldDeltaDeg = 0.0f;
+    // Volta ao caminho normal com tudo o que é histórico recomeçando: o que
+    // foi visto com o filtro aberto não vale.
+    const uint32_t now = millis();
+    resetWindow(now);
+    _lastSampleMs = now;  // a captura já integrou esse intervalo
+    _histCount = 0;
+    _hasPrevRaw = false;
+    _prevRawAxisCount = 0;
+    _hasPrevRead = false;
+    _shockBits = 0;
+    _shockUntilMs = now;
+    _wasInShock = false;
+    _shockReplayPending = false;
+    _shockRecCount = 0;
+    _hasPrevIntegRate = false;
+    _pendingDtS = 0.0f;
+    _slewRejects = 0;
+}
+
+void PanSensor::addCaptureDeltaDeg(float deltaDeg) {
+    if (!_captureHold || !_biasReady) {
+        return;
+    }
+    const float before = _panDeg;
+    _panDeg += deltaDeg;
+    clampIntegrator();
+    _heldDeltaDeg += _panDeg - before;
+    const float v = readPanDeg();
+    if (!_heldHasPeaks) {
+        _heldMinDeg = _heldMaxDeg = v;
+        _heldHasPeaks = true;
+    } else {
+        _heldMinDeg = fminf(_heldMinDeg, v);
+        _heldMaxDeg = fmaxf(_heldMaxDeg, v);
+    }
 }
 
 void PanSensor::closeWindow(uint32_t now) {

@@ -96,6 +96,7 @@ void ModbusSlave::handleReadInputRegisters(uint16_t startAddr, uint16_t count) {
     // início e a versão sozinha, então o início da leitura desambigua.
     bool tiltBlock = startAddr == REG_VIBRATION_BLOCK_START;
     bool panBlock = startAddr == REG_VIBRATION_PAN_BLOCK_START;
+    bool tiltRateBlock = startAddr == REG_VIBRATION_TILT_RATE_BLOCK_START;
 
     uint16_t values[125];
     for (uint16_t i = 0; i < count; i++) {
@@ -104,6 +105,8 @@ void ModbusSlave::handleReadInputRegisters(uint16_t startAddr, uint16_t count) {
             values[i] = static_cast<uint16_t>(_vibration.sampleAt(_vibrationCursor + i));
         } else if (panBlock && addr < REG_VIBRATION_PAN_BLOCK_START + VIBRATION_BLOCK_SIZE) {
             values[i] = static_cast<uint16_t>(_vibration.panSampleAt(_vibrationCursor + i));
+        } else if (tiltRateBlock && addr < REG_VIBRATION_TILT_RATE_BLOCK_START + VIBRATION_BLOCK_SIZE) {
+            values[i] = static_cast<uint16_t>(_vibration.tiltRateSampleAt(_vibrationCursor + i));
         } else if (addr == REG_ANGLE_INPUT) {
             values[i] = static_cast<uint16_t>(lroundf(_sensor.readAngleDeg() * ANGLE_SCALE));
         } else if (addr == REG_PAN_INPUT) {
@@ -122,6 +125,16 @@ void ModbusSlave::handleReadInputRegisters(uint16_t startAddr, uint16_t count) {
             values[i] = _vibration.progressPercent();
         } else if (addr == REG_VIBRATION_SAMPLE_COUNT) {
             values[i] = _vibration.sampleCount();
+        } else if (addr == REG_VIBRATION_RATE_MHZ_HI) {
+            values[i] = static_cast<uint16_t>(_vibration.rateMilliHz() >> 16);
+        } else if (addr == REG_VIBRATION_RATE_MHZ_LO) {
+            values[i] = static_cast<uint16_t>(_vibration.rateMilliHz() & 0xFFFF);
+        } else if (addr == REG_VIBRATION_REPEATED) {
+            values[i] = _vibration.repeatedSamples();
+        } else if (addr == REG_VIBRATION_ERROR) {
+            values[i] = static_cast<uint16_t>(_vibration.error());
+        } else if (addr == REG_VIBRATION_CHANNELS) {
+            values[i] = _vibration.channels();
         } else if (addr == REG_FIRMWARE_VERSION) {
             values[i] = FIRMWARE_VERSION_CODE;
         } else {

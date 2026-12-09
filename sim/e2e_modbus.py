@@ -18,7 +18,7 @@ sys.path.insert(0, APP)
 import pymodbus  # noqa: E402
 from data_source import modbus_source as ms  # noqa: E402
 from limits.limit_tracker import TILT_AXIS  # noqa: E402
-from limits.vibration_stats import analyze_axis  # noqa: E402
+from limits.vibration_stats import analyze_axis, capture_rate_hz  # noqa: E402
 
 EXE = sys.argv[1]
 _cfg = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "firmware", "src", "Config.h")).read()
@@ -118,10 +118,15 @@ except Exception as e:  # noqa: BLE001
     check("calibrar/resetar", False, str(e))
 done, wall = vibration(rd.src, 3, 100, 60)
 if done.get("r"):
-    st = analyze_axis(done["r"], 100, TILT_AXIS).stats
+    # Taxa REAL (o relógio do sensor emulado é 0,7% rápido: 100,7 Hz) e o giro
+    # do tilt (firmware >= 1.7.0) chegando pela USB também.
+    rate = capture_rate_hz(done["r"])
+    st = analyze_axis(done["r"], rate, TILT_AXIS).stats
     check("Modo Vibração 3 s @ 100 Hz", len(done["r"]) == 300 and abs(st.dominant_freq_hz - 3) < 0.1
-          and abs(st.dominant_amplitude_deg - 0.5) < 0.05,
-          f"{len(done['r'])} amostras, {st.dominant_freq_hz:.2f} Hz, {st.dominant_amplitude_deg:.3f}°, {wall:.1f} s")
+          and abs(st.dominant_amplitude_deg - 0.5) < 0.05 and abs(rate - 100.7) < 0.3
+          and st.method == "giroscópio + acelerômetro",
+          f"{len(done['r'])} amostras a {rate:.2f} Hz, {st.dominant_freq_hz:.2f} Hz, "
+          f"{st.dominant_amplitude_deg:.3f}°, {st.method}, {wall:.1f} s")
 else:
     check("Modo Vibração 3 s @ 100 Hz", False, str(done.get("e", "sem resposta")))
 rd.stop()

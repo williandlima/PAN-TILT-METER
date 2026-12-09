@@ -34,6 +34,31 @@ public:
     bool setDlpfForSampleRate(uint16_t rateHz);
     bool restoreDefaultDlpf();
 
+    // ---- FIFO do chip: Modo Vibração (1.7.0) ----
+    // Até a 1.6.34 a captura lia os registradores de dado no ritmo do loop,
+    // duas transações por amostra: o teto era 500 amostras/s, e o
+    // espaçamento real dependia do loop (BLE, Modbus). Com a FIFO, quem
+    // marca o tempo é o próprio chip — uma amostra a cada 1 ms
+    // (FIFO_SAMPLE_RATE_HZ, com o DLPF ligado) —, e o firmware só esvazia o
+    // buffer de 1024 bytes a cada iteração do loop. Acelerômetro e giro saem
+    // do MESMO instante (12 bytes por amostra).
+    //
+    // Não mexe na leitura contínua: os registradores de dado continuam sendo
+    // atualizados a 1 kHz como sempre (SMPLRT_DIV = 0, o padrão de fábrica).
+    struct RawMotion {
+        float ax, ay, az;  // g
+        float gx, gy, gz;  // graus/s
+        bool plausible;    // false = quadro de lixo (ver accelPlausible)
+    };
+    static constexpr uint16_t FIFO_SAMPLE_RATE_HZ = 1000;  // nominal; o oscilador do chip erra ~1%
+    static constexpr int FIFO_OVERFLOW = -1;   // transbordou: amostras perdidas
+    static constexpr int FIFO_BUS_ERROR = -2;  // leitura curta: alinhamento perdido
+    bool startFifo();  // zera e liga a FIFO (acelerômetro + giro)
+    void stopFifo();   // desliga e zera
+    // Lê até `maxSamples` amostras completas. Devolve quantas leu (0 se
+    // ainda não há nenhuma), FIFO_OVERFLOW ou FIFO_BUS_ERROR.
+    int readFifo(RawMotion *out, int maxSamples);
+
     // Chamar a cada iteração do loop(). A cada MPU_HEALTH_CHECK_INTERVAL_MS
     // relê a configuração do chip e, se ela não bater com a esperada (sensor
     // reiniciado por queda de alimentação volta em SLEEP, entregando zeros),
@@ -53,6 +78,20 @@ private:
     static constexpr uint8_t REG_GYRO_CONFIG = 0x1B;
     static constexpr uint8_t REG_ACCEL_CONFIG = 0x1C;
     static constexpr uint8_t REG_ACCEL_XOUT_H = 0x3B;
+    static constexpr uint8_t REG_SMPLRT_DIV = 0x19;
+    static constexpr uint8_t REG_FIFO_EN = 0x23;
+    static constexpr uint8_t REG_USER_CTRL = 0x6A;
+    static constexpr uint8_t REG_FIFO_COUNTH = 0x72;
+    static constexpr uint8_t REG_FIFO_R_W = 0x74;
+    static constexpr uint8_t FIFO_EN_ACCEL_GYRO = 0x78;  // XG | YG | ZG | ACCEL
+    static constexpr uint8_t USER_CTRL_FIFO_EN = 0x40;
+    static constexpr uint8_t USER_CTRL_FIFO_RESET = 0x04;
+    static constexpr int FIFO_SAMPLE_BYTES = 12;          // accel XYZ + giro XYZ (sem temperatura)
+    // Transborda em 1024 bytes; com folga de 2 amostras, para nunca ler um
+    // buffer que já começou a perder a amostra mais antiga.
+    static constexpr int FIFO_MAX_SAFE_BYTES = 1024 - 2 * FIFO_SAMPLE_BYTES;
+    // Buffer da Wire do ESP32: 128 bytes por transação -> 10 amostras.
+    static constexpr int FIFO_SAMPLES_PER_TRANSFER = 10;
     static constexpr float ACCEL_SENSITIVITY_LSB_PER_G = 16384.0f;
     static constexpr float GYRO_SENSITIVITY_LSB_PER_DPS = 32.8f;
 
@@ -84,6 +123,13 @@ private:
     // filtrado a 21Hz e a taxa maior não mediria nada de novo.
     static constexpr uint8_t DLPF_CFG_44HZ = 0x03;
     static constexpr uint8_t DLPF_CFG_94HZ = 0x02;
+    // 1.7.0: 184 Hz para a captura a 1000 amostras/s; 10 e 5 Hz para as
+    // taxas baixas (ver setDlpfForSampleRate). Todas mantêm o chip
+    // amostrando a 1 kHz — só DLPF_CFG = 0 (260 Hz) muda o giro para 8 kHz,
+    // e esse não é usado.
+    static constexpr uint8_t DLPF_CFG_184HZ = 0x01;
+    static constexpr uint8_t DLPF_CFG_10HZ = 0x05;
+    static constexpr uint8_t DLPF_CFG_5HZ = 0x06;
 
     // Fundo de escala do acelerômetro: +-2g (o mais sensível, ideal para
     // inclinação). É o padrão de fábrica, mas fica explícito para o driver

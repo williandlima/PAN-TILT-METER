@@ -267,6 +267,21 @@ public:
     // AngleSensor::calibrate(), pela mesma ação de calibração dos apps.
     void calibrate();
 
+    // Modo Vibração (1.7.1): enquanto a captura dura, o filtro do sensor fica
+    // aberto (até 184 Hz) para todo o firmware. Na 1.7.0 o pan seguia o
+    // caminho normal nesse período, lendo os registradores a 100 Hz: a
+    // vibração do motor do PTU, sem o filtro de 21 Hz, rebatia para baixa
+    // frequência, disparava o modo tranco e podia ensinar um bias errado — o
+    // pan andava durante a captura e seguia errado depois. Agora, durante a
+    // captura, o pan NÃO usa os registradores: integra a taxa de pan das
+    // próprias amostras da FIFO (addCaptureDeltaDeg, até 1 kHz, sem
+    // rebatimento), sem tranco, sem janelas parado/movimento e sem aprender
+    // bias. Ao sair: se o pan andou menos de PAN_CAPTURE_STILL_DEG na captura,
+    // o eixo estava parado e o resíduo (bias, vibração) é descontado — o que
+    // o ZUPT faria —; as janelas recomeçam limpas.
+    void setCaptureHold(bool on);
+    void addCaptureDeltaDeg(float deltaDeg);
+
     // true depois que duas janelas coerentes estabeleceram o bias (até lá o
     // ângulo fica congelado, ~2 s após o boot).
     bool biasReady() const { return _biasReady; }
@@ -283,6 +298,10 @@ public:
     // cancelamento, e ainda deixa o bias residual concentrado em 0 Hz, onde
     // a análise espectral já o descarta por construção.
     float readInstantRateDps();
+    // Modo Vibração 1.7.0: a mesma conta de readInstantRateDps(), sobre uma
+    // amostra crua da FIFO do MPU6050 (acelerômetro em g, giro em graus/s).
+    // const: não faz I2C nem mexe no estado do integrador.
+    float vibrationRateDps(float ax, float ay, float az, float gx, float gy, float gz) const;
 
     // Estado interno para diagnóstico em campo (characteristic
     // CHAR_PAN_DIAGNOSTICS_UUID, lida por python-app/tools/diagnostico_pan.py).
@@ -359,6 +378,13 @@ private:
     void closeSubBlock();
     // Detector de tranco (PAN_SHOCK_*): saltos grandes nas últimas amostras.
     uint8_t _shockBits = 0;
+    // Modo Vibração (setCaptureHold).
+    bool _captureHold = false;
+    float _heldDeltaDeg = 0.0f;
+    // Extremos vistos durante a captura: só entram no peak-hold se o
+    // movimento for mantido na saída (senão o eixo estava parado).
+    float _heldMinDeg = 0.0f, _heldMaxDeg = 0.0f;
+    bool _heldHasPeaks = false;
     uint32_t _shockUntilMs = 0;
     uint32_t _shockSamplesTotal = 0;
     bool _wasInShock = false;

@@ -52,6 +52,13 @@ consistentes:
     conversão. O firmware envia todos os pacotes de tilt, depois todos os de
     pan, e só então notifica "pronto". Firmware anterior à v1.3.0 não tem
     essa característica — a captura sai só com o tilt.
+  - Firmware >= 1.7.0: terceiro canal em
+    `VIBRATION_TILT_RATE_DATA_CHARACTERISTIC_UUID` (giro do tilt, graus/s *
+    `PAN_RATE_SCALE`), enviado depois do pan; o "pronto" ganha os bytes 4-7 =
+    taxa REAL em mHz (uint32 LE), 8-9 = amostras repetidas, 10 = canais; o
+    "erro" ganha o byte 2 = motivo. Pacotes de até 100 amostras quando o MTU
+    negociado permite. Retransmissão: canal 0 = tilt, 1 = pan, 2 = giro do
+    tilt.
 - Versão do firmware: `FIRMWARE_VERSION_CHARACTERISTIC_UUID`, read-only,
   2 bytes little-endian = `major*10000 + minor*100 + patch` (ex: "1.0.0" ->
   10000). Valor fixo (não muda em runtime, sem notify).
@@ -83,6 +90,7 @@ from data_source.base import (
     IAngleDataSource,
     ReadingCallback,
     build_vibration_readings,
+    vibration_error_message,
 )
 
 SERVICE_UUID = "6e6e0001-3c17-4a2e-8f4b-1a2b3c4d5e6f"
@@ -95,6 +103,9 @@ VIBRATION_RESEND_CHARACTERISTIC_UUID = "6e6e000a-3c17-4a2e-8f4b-1a2b3c4d5e6f"
 FIRMWARE_VERSION_CHARACTERISTIC_UUID = "6e6e0007-3c17-4a2e-8f4b-1a2b3c4d5e6f"
 PAN_CHARACTERISTIC_UUID = "6e6e0008-3c17-4a2e-8f4b-1a2b3c4d5e6f"
 VIBRATION_PAN_DATA_CHARACTERISTIC_UUID = "6e6e0009-3c17-4a2e-8f4b-1a2b3c4d5e6f"
+# Giro do tilt na captura de vibração (firmware >= 1.7.0): velocidade angular
+# em torno do eixo do tilt, graus/s * PAN_RATE_SCALE, mesmo formato de pacote.
+VIBRATION_TILT_RATE_DATA_CHARACTERISTIC_UUID = "6e6e000e-3c17-4a2e-8f4b-1a2b3c4d5e6f"
 PEAKS_CHARACTERISTIC_UUID = "6e6e000c-3c17-4a2e-8f4b-1a2b3c4d5e6f"  # não 000a: já usado pela retransmissão de vibração
 RESET_PEAKS_CHARACTERISTIC_UUID = "6e6e000b-3c17-4a2e-8f4b-1a2b3c4d5e6f"
 ANGLE_SCALE = 100.0
@@ -117,6 +128,13 @@ CONNECT_TIMEOUT_S = 10.0
 # perdidos, mas curto o bastante para o usuário perceber a queda na hora.
 NOTIFY_TIMEOUT_S = 5.0
 VIBRATION_TIMEOUT_MARGIN_S = 30.0
+# Depois do tempo da captura, a espera pelo "pronto" só desiste se ficar este
+# tempo sem chegar NADA do ESP32 (status ou pacote de dados): a transferência
+# de 3 canais de até 10000 amostras, num adaptador que fica no MTU mínimo,
+# passa de um minuto e estourava a margem fixa (revisão).
+VIBRATION_TRANSFER_IDLE_S = 15.0
+# Firmware anterior à 1.7.0 não informa a taxa real e amostra no máximo a 500/s.
+LEGACY_MAX_RATE_HZ = 500.0
 
 # Retransmissão de amostras perdidas na captura de vibração (firmware >=
 # 1.4.0). Notificação BLE não tem confirmação: se a fila do rádio do ESP32
@@ -428,13 +446,17 @@ class BleAngleSource(IAngleDataSource):
         return
 
     async def _run_vibration_capture_async(self, duration_s: float, rate_hz: float, on_progress, on_done) -> None:
-        samples: dict[int, int] = {}
-        pan_samples: dict[int, int] = {}
-        total_expected: list[int] = []
+        # Um dicionário índice -> valor por canal: 0 = tilt (acelerômetro),
+        # 1 = pan (taxa), 2 = giro do tilt (taxa, firmware >= 1.7.0).
+        channels: dict[int, dict[int, int]] = {0: {}, 1: {}, 2: {}}
+        subscribed = {0: True, 1: False, 2: False}
+        ready: dict[str, int] = {}
         error_holder: list[str] = []
         done_event = asyncio.Event()
+        last_activity = [time.monotonic()]
 
         def _on_status(_characteristic, raw: bytearray) -> None:
+            last_activity[0] = time.monotonic()
             if len(raw) < 2:
                 return
             status, progress = raw[0], raw[1]
@@ -442,10 +464,15 @@ class BleAngleSource(IAngleDataSource):
                 on_progress(float(progress))
             elif status == 2:
                 if len(raw) >= 4:
-                    total_expected.append(raw[2] | (raw[3] << 8))
+                    ready["total"] = raw[2] | (raw[3] << 8)
+                # 1.7.0+: taxa REAL em mHz, amostras repetidas e canais.
+                if len(raw) >= 11:
+                    ready["rate_mhz"] = int.from_bytes(bytes(raw[4:8]), "little")
+                    ready["repeated"] = raw[8] | (raw[9] << 8)
+                    ready["channels"] = raw[10]
                 done_event.set()
             elif status == 3:
-                error_holder.append("Firmware reportou erro durante a captura de vibração.")
+                error_holder.append(vibration_error_message(raw[2] if len(raw) >= 3 else None))
                 done_event.set()
 
         def _decode_packet_into(target: dict[int, int], raw: bytearray) -> None:
@@ -458,65 +485,97 @@ class BleAngleSource(IAngleDataSource):
                 target[start_index + i // 2] = _to_signed16(raw_value)
 
         def _report_transfer_progress() -> None:
-            # A transferência é a fase mais longa de uma captura em taxa alta
-            # (os dados saem em pacotes de 8 amostras): sem progresso aqui, a
-            # barra ficava cravada em 100% e parecia travamento.
-            expected = total_expected[0] if total_expected else 0
-            if expected:
-                received = len(samples) + len(pan_samples)
-                on_progress(min(100.0, 100.0 * received / (2 * expected)),
+            # A transferência é uma fase longa numa captura em taxa alta: sem
+            # progresso aqui, a barra ficava cravada em 100% e parecia
+            # travamento. O total só chega no "pronto"; antes dele, estima
+            # pelo pedido.
+            expected = ready.get("total") or int(duration_s * rate_hz)
+            n_channels = sum(1 for c in subscribed.values() if c)
+            if expected and n_channels:
+                received = sum(len(channels[c]) for c, on in subscribed.items() if on)
+                on_progress(min(100.0, 100.0 * received / (n_channels * expected)),
                             "Transferindo amostras do ESP32...")
 
-        def _on_data(_characteristic, raw: bytearray) -> None:
-            _decode_packet_into(samples, raw)
-            _report_transfer_progress()
-
-        def _on_pan_data(_characteristic, raw: bytearray) -> None:
-            _decode_packet_into(pan_samples, raw)
-            _report_transfer_progress()
+        def _handler(channel: int):
+            def _on_data(_characteristic, raw: bytearray) -> None:
+                last_activity[0] = time.monotonic()
+                _decode_packet_into(channels[channel], raw)
+                _report_transfer_progress()
+            return _on_data
 
         client = self._client
-        pan_subscribed = False
+        optional = {1: VIBRATION_PAN_DATA_CHARACTERISTIC_UUID, 2: VIBRATION_TILT_RATE_DATA_CHARACTERISTIC_UUID}
         self._vibration_active = True
         try:
             await client.start_notify(VIBRATION_STATUS_CHARACTERISTIC_UUID, _on_status)
-            await client.start_notify(VIBRATION_DATA_CHARACTERISTIC_UUID, _on_data)
-            try:
-                await client.start_notify(VIBRATION_PAN_DATA_CHARACTERISTIC_UUID, _on_pan_data)
-                pan_subscribed = True
-            except Exception:  # noqa: BLE001 - firmware anterior à v1.3.0: segue só com o tilt
-                pan_subscribed = False
+            await client.start_notify(VIBRATION_DATA_CHARACTERISTIC_UUID, _handler(0))
+            for channel, uuid in optional.items():
+                try:
+                    await client.start_notify(uuid, _handler(channel))
+                    subscribed[channel] = True
+                except Exception:  # noqa: BLE001 - firmware sem esse canal (pan < 1.3.0, giro do tilt < 1.7.0)
+                    subscribed[channel] = False
 
             config = struct.pack("<HH", int(duration_s), int(rate_hz))
             await client.write_gatt_char(VIBRATION_CONFIG_CHARACTERISTIC_UUID, config, response=True)
 
-            try:
-                await asyncio.wait_for(done_event.wait(), timeout=duration_s + VIBRATION_TIMEOUT_MARGIN_S)
-            except asyncio.TimeoutError:
-                on_done(None, "Tempo esgotado aguardando a captura de vibração.")
-                return
+            capture_deadline = time.monotonic() + duration_s + VIBRATION_TIMEOUT_MARGIN_S
+            while not done_event.is_set():
+                try:
+                    await asyncio.wait_for(done_event.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+                now = time.monotonic()
+                if (not done_event.is_set() and now > capture_deadline
+                        and now - last_activity[0] > VIBRATION_TRANSFER_IDLE_S):
+                    on_done(None, "Tempo esgotado aguardando a captura de vibração.")
+                    return
 
             if error_holder:
                 on_done(None, error_holder[0])
                 return
 
-            sample_count = total_expected[0] if total_expected else len(samples)
+            sample_count = ready.get("total", len(channels[0]))
+            # Canal que o firmware diz não ter (bits de canais, 1.7.0+) não é
+            # esperado nem cobrado na retransmissão.
+            if "channels" in ready:
+                if not ready["channels"] & 0x02:
+                    subscribed[1] = False
+                if not ready["channels"] & 0x04:
+                    subscribed[2] = False
 
             missing = await self._recover_missing_samples(
-                client, sample_count, samples, pan_samples if pan_subscribed else None, done_event
+                client, sample_count, {c: channels[c] for c, on in subscribed.items() if on}, done_event
             )
             if missing:
                 on_done(None, missing)
                 return
 
-            t_start = time.time() - sample_count / rate_hz
-            angles = [samples[i] / ANGLE_SCALE for i in range(sample_count)]
-            pan_rates = (
-                [pan_samples[i] / PAN_RATE_SCALE for i in range(sample_count)]
-                if pan_subscribed and pan_samples
-                else None
+            # Taxa REAL medida pelo firmware (1.7.0+); firmware antigo amostra
+            # na taxa pedida, contada pelo cristal do ESP32.
+            measured = ready.get("rate_mhz", 0) > 0
+            # Sem a taxa medida (firmware < 1.7.0), ele limitou a 500/s.
+            real_rate = ready["rate_mhz"] / 1000.0 if measured else min(float(rate_hz), LEGACY_MAX_RATE_HZ)
+            t_start = time.time() - sample_count / real_rate
+
+            def series(channel: int, scale: float) -> list[float] | None:
+                if not subscribed[channel] or not channels[channel]:
+                    return None
+                return [channels[channel][i] / scale for i in range(sample_count)]
+
+            on_done(
+                build_vibration_readings(
+                    series(0, ANGLE_SCALE) or [],
+                    series(1, PAN_RATE_SCALE),
+                    real_rate,
+                    t_start,
+                    tilt_rates_dps=series(2, PAN_RATE_SCALE),
+                    requested_rate_hz=rate_hz,
+                    repeated_samples=ready.get("repeated", 0),
+                    rate_measured=measured,
+                ),
+                None,
             )
-            on_done(build_vibration_readings(angles, pan_rates, rate_hz, t_start), None)
         except Exception as exc:  # noqa: BLE001
             on_done(None, f"Erro BLE na captura de vibração: {exc}")
         finally:
@@ -524,8 +583,9 @@ class BleAngleSource(IAngleDataSource):
             try:
                 await client.stop_notify(VIBRATION_STATUS_CHARACTERISTIC_UUID)
                 await client.stop_notify(VIBRATION_DATA_CHARACTERISTIC_UUID)
-                if pan_subscribed:
-                    await client.stop_notify(VIBRATION_PAN_DATA_CHARACTERISTIC_UUID)
+                for channel, uuid in optional.items():
+                    if subscribed[channel]:
+                        await client.stop_notify(uuid)
             except Exception:  # noqa: BLE001 - já desconectado/encerrando
                 pass
 
@@ -533,17 +593,17 @@ class BleAngleSource(IAngleDataSource):
         self,
         client,
         sample_count: int,
-        samples: dict[int, int],
-        pan_samples: dict[int, int] | None,
+        channels: dict[int, dict[int, int]],
         done_event: "asyncio.Event",
     ) -> str | None:
         """Completa buracos deixados por notificações BLE perdidas, pedindo ao
         firmware que retransmita a partir do primeiro índice faltante de cada
-        eixo. Devolve `None` quando as duas séries ficaram completas, ou a
-        mensagem de erro a reportar quando não foi possível completá-las.
+        canal (0 = tilt, 1 = pan, 2 = giro do tilt). Devolve `None` quando as
+        séries ficaram completas, ou a mensagem de erro a reportar quando não
+        foi possível completá-las.
 
         Notificação BLE não é confirmada: com a fila do rádio cheia, o pacote
-        some sem aviso. A versão anterior deste código montava a série com
+        some sem aviso. Uma versão antiga deste código montava a série com
         `sorted(samples)`, o que ignorava o buraco e ADIANTAVA no tempo todas
         as amostras seguintes — corrompendo o espectro em silêncio. Preferir
         um erro explícito a um resultado plausível e errado é o ponto todo
@@ -556,34 +616,27 @@ class BleAngleSource(IAngleDataSource):
                     return i
             return None
 
+        def missing_in(target: dict[int, int]) -> int:
+            return sum(1 for i in range(sample_count) if i not in target)
+
         def missing_count() -> int:
-            n = sum(1 for i in range(sample_count) if i not in samples)
-            if pan_samples is not None:
-                n += sum(1 for i in range(sample_count) if i not in pan_samples)
-            return n
+            return sum(missing_in(t) for t in channels.values())
 
         rounds = 0
         stalled = 0
         last_missing = missing_count()
         while rounds < VIBRATION_RESEND_MAX_ROUNDS and stalled < VIBRATION_RESEND_STALLED_ROUNDS:
             rounds += 1
-            pending: list[tuple[int, bool]] = []
-            idx = first_missing(samples)
-            if idx is not None:
-                pending.append((idx, False))
-            if pan_samples is not None:
-                idx = first_missing(pan_samples)
-                if idx is not None:
-                    pending.append((idx, True))
+            pending = [(idx, ch) for ch, target in channels.items() if (idx := first_missing(target)) is not None]
             if not pending:
                 return None
 
             done_event.clear()
-            for start_index, is_pan in pending:
+            for start_index, channel in pending:
                 try:
                     await client.write_gatt_char(
                         VIBRATION_RESEND_CHARACTERISTIC_UUID,
-                        struct.pack("<HB", start_index, 1 if is_pan else 0),
+                        struct.pack("<HB", start_index, channel),
                         response=True,
                     )
                 except Exception:  # noqa: BLE001 - firmware anterior à v1.4.0 não tem essa característica
@@ -601,19 +654,14 @@ class BleAngleSource(IAngleDataSource):
             stalled = stalled + 1 if now_missing >= last_missing else 0
             last_missing = now_missing
 
-        faltando_tilt = sum(1 for i in range(sample_count) if i not in samples)
-        faltando_pan = (
-            sum(1 for i in range(sample_count) if i not in pan_samples)
-            if pan_samples is not None
-            else 0
-        )
-        if faltando_tilt == 0 and faltando_pan == 0:
+        if missing_count() == 0:
             return None
+        names = {0: "de inclinação", 1: "de azimute", 2: "do giro da inclinação"}
+        detail = ", ".join(f"{missing_in(t)} {names[c]}" for c, t in channels.items() if missing_in(t))
         return (
             f"A captura chegou incompleta mesmo após {rounds} rodadas de "
-            f"retransmissão ({faltando_tilt} amostras de inclinação e {faltando_pan} de azimute "
-            f"faltando de {sample_count}). Aproxime o ESP32 do computador e repita, ou use o modo "
-            f"USB/Modbus RTU, que não perde pacotes."
+            f"retransmissão (faltando {detail}, de {sample_count} amostras). Aproxime o ESP32 do "
+            f"computador e repita, ou use o modo USB/Modbus RTU, que não perde pacotes."
         )
 
     def start(self, on_reading: ReadingCallback, on_error: ErrorCallback | None = None) -> None:

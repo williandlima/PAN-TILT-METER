@@ -102,12 +102,22 @@ bool Mpu6050::setDlpfForSampleRate(uint16_t rateHz) {
     // Banda do filtro escolhida bem abaixo de Nyquist (rateHz/2), para ele
     // continuar servindo de anti-aliasing, mas alta o bastante para não
     // apagar o que a taxa maior foi feita para medir. As bandas disponíveis
-    // no chip são discretas (21/44/94/184/260Hz).
-    uint8_t cfg = DLPF_CFG_21HZ;
-    if (rateHz >= 400) {
-        cfg = DLPF_CFG_94HZ;  // Nyquist >= 200Hz: 2,1x de margem
+    // no chip são discretas (5/10/21/44/94/184Hz com a amostragem de 1 kHz).
+    // Margem de pelo menos ~2x entre a banda e Nyquist em toda a faixa: até
+    // a 1.6.34, 50 amostras/s usavam a banda de 21 Hz com Nyquist de 25 Hz, e
+    // o que vibrasse entre 25 e 50 Hz voltava rebatido para dentro do
+    // espectro como uma frequência falsa.
+    uint8_t cfg = DLPF_CFG_5HZ;
+    if (rateHz >= 1000) {
+        cfg = DLPF_CFG_184HZ;  // Nyquist 500Hz: 2,7x de margem
+    } else if (rateHz >= 400) {
+        cfg = DLPF_CFG_94HZ;   // Nyquist >= 200Hz: 2,1x
     } else if (rateHz >= 200) {
-        cfg = DLPF_CFG_44HZ;  // Nyquist >= 100Hz: 2,3x de margem
+        cfg = DLPF_CFG_44HZ;   // Nyquist >= 100Hz: 2,3x
+    } else if (rateHz >= 100) {
+        cfg = DLPF_CFG_21HZ;   // Nyquist >= 50Hz: 2,4x
+    } else if (rateHz >= 50) {
+        cfg = DLPF_CFG_10HZ;   // Nyquist >= 25Hz: 2,5x
     }
     _dlpfCfg = cfg;  // maintain() compara o chip com isto
     return writeRegister(REG_CONFIG, cfg);
@@ -116,6 +126,80 @@ bool Mpu6050::setDlpfForSampleRate(uint16_t rateHz) {
 bool Mpu6050::restoreDefaultDlpf() {
     _dlpfCfg = DLPF_CFG_21HZ;
     return writeRegister(REG_CONFIG, DLPF_CFG_21HZ);
+}
+
+bool Mpu6050::startFifo() {
+    // SMPLRT_DIV = 0 é o padrão de fábrica (1 kHz com DLPF ligado); escrito
+    // aqui só para não depender do estado em que o chip foi encontrado.
+    return writeRegister(REG_SMPLRT_DIV, 0) && writeRegister(REG_FIFO_EN, 0) &&
+           writeRegister(REG_USER_CTRL, USER_CTRL_FIFO_RESET) &&
+           writeRegister(REG_FIFO_EN, FIFO_EN_ACCEL_GYRO) && writeRegister(REG_USER_CTRL, USER_CTRL_FIFO_EN);
+}
+
+void Mpu6050::stopFifo() {
+    writeRegister(REG_FIFO_EN, 0);
+    writeRegister(REG_USER_CTRL, USER_CTRL_FIFO_RESET);
+    writeRegister(REG_USER_CTRL, 0);
+}
+
+int Mpu6050::readFifo(RawMotion *out, int maxSamples) {
+    Wire.beginTransmission(I2C_ADDRESS);
+    Wire.write(REG_FIFO_COUNTH);
+    if (Wire.endTransmission(false) != 0 || Wire.requestFrom(I2C_ADDRESS, static_cast<uint8_t>(2)) != 2) {
+        fail();
+        return 0;  // nada foi consumido da FIFO: tenta de novo na próxima iteração
+    }
+    const uint8_t hi = static_cast<uint8_t>(Wire.read());
+    const uint8_t lo = static_cast<uint8_t>(Wire.read());
+    const int count = (hi << 8) | lo;
+    if (count > FIFO_MAX_SAFE_BYTES) {
+        return FIFO_OVERFLOW;
+    }
+    int n = count / FIFO_SAMPLE_BYTES;
+    if (n > maxSamples) {
+        n = maxSamples;
+    }
+    int done = 0;
+    while (done < n) {
+        int k = n - done;
+        if (k > FIFO_SAMPLES_PER_TRANSFER) {
+            k = FIFO_SAMPLES_PER_TRANSFER;
+        }
+        const uint8_t bytes = static_cast<uint8_t>(k * FIFO_SAMPLE_BYTES);
+        Wire.beginTransmission(I2C_ADDRESS);
+        Wire.write(REG_FIFO_R_W);
+        if (Wire.endTransmission(false) != 0) {
+            fail();
+            return done;  // o endereço não chegou ao chip: nada consumido
+        }
+        if (Wire.requestFrom(I2C_ADDRESS, bytes) != bytes) {
+            fail();
+            return FIFO_BUS_ERROR;  // parte de uma amostra pode ter saído da FIFO
+        }
+        for (int s = 0; s < k; s++) {
+            uint8_t b[FIFO_SAMPLE_BYTES];
+            for (int i = 0; i < FIFO_SAMPLE_BYTES; i++) {
+                b[i] = static_cast<uint8_t>(Wire.read());
+            }
+            const int16_t rax = static_cast<int16_t>((b[0] << 8) | b[1]);
+            const int16_t ray = static_cast<int16_t>((b[2] << 8) | b[3]);
+            const int16_t raz = static_cast<int16_t>((b[4] << 8) | b[5]);
+            const int16_t rgx = static_cast<int16_t>((b[6] << 8) | b[7]);
+            const int16_t rgy = static_cast<int16_t>((b[8] << 8) | b[9]);
+            const int16_t rgz = static_cast<int16_t>((b[10] << 8) | b[11]);
+            RawMotion &m = out[done + s];
+            m.plausible = accelPlausible(rax, ray, raz) && rgx != INT16_MIN && rgx != INT16_MAX &&
+                          rgy != INT16_MIN && rgy != INT16_MAX && rgz != INT16_MIN && rgz != INT16_MAX;
+            m.ax = rax / ACCEL_SENSITIVITY_LSB_PER_G;
+            m.ay = ray / ACCEL_SENSITIVITY_LSB_PER_G;
+            m.az = raz / ACCEL_SENSITIVITY_LSB_PER_G;
+            m.gx = rgx / GYRO_SENSITIVITY_LSB_PER_DPS;
+            m.gy = rgy / GYRO_SENSITIVITY_LSB_PER_DPS;
+            m.gz = rgz / GYRO_SENSITIVITY_LSB_PER_DPS;
+        }
+        done += k;
+    }
+    return done;
 }
 
 bool Mpu6050::writeRegister(uint8_t reg, uint8_t value) {
