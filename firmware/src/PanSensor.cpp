@@ -131,6 +131,16 @@ void PanSensor::update() {
         _lastAttemptMs = now;
         return;  // falha de I2C: preserva o estado em vez de corrompê-lo
     }
+    if (_captureHold) {
+        // Captura do Modo Vibração: quem integra é addCaptureDeltaDeg, com as
+        // amostras da FIFO. Aqui só o relógio anda (sem buraco depois).
+        _failedAttempt = false;
+        _hasLastSample = true;
+        _lastSampleMs = now;
+        _lastGyro = gyro;
+        _lastUp = up;
+        return;
+    }
     // TRANCO (1.6.33, ver PAN_SHOCK_*): a placa balançando numa ressonância
     // mecânica (partida e parada do motor de passo do PTU) dá saltos grandes
     // entre amostras por dezenas de amostras seguidas; um quadro de lixo do
@@ -351,6 +361,52 @@ void PanSensor::update() {
     // Extremos amostrados a 100 Hz, e não na cadência do protocolo: uma
     // varredura do motor a 20-30°/s atravessa vários graus entre duas leituras
     // do app. Ver minPanDeg() em PanSensor.h.
+    _peaks.push(readPanDeg());
+}
+
+void PanSensor::setCaptureHold(bool on) {
+    if (on == _captureHold) {
+        return;
+    }
+    _captureHold = on;
+    if (on) {
+        _heldDeltaDeg = 0.0f;
+        return;
+    }
+    // Eixo parado durante a captura: o que se acumulou é resíduo (bias,
+    // vibração), não giro — descontado, como o ZUPT faria.
+    if (fabsf(_heldDeltaDeg) < PAN_CAPTURE_STILL_DEG) {
+        _panDeg -= _heldDeltaDeg;
+        clampIntegrator();
+    }
+    _heldDeltaDeg = 0.0f;
+    // Volta ao caminho normal com tudo o que é histórico recomeçando: o que
+    // foi visto com o filtro aberto não vale.
+    const uint32_t now = millis();
+    resetWindow(now);
+    _lastSampleMs = now;  // a captura já integrou esse intervalo
+    _histCount = 0;
+    _hasPrevRaw = false;
+    _prevRawAxisCount = 0;
+    _hasPrevRead = false;
+    _shockBits = 0;
+    _shockUntilMs = now;
+    _wasInShock = false;
+    _shockReplayPending = false;
+    _shockRecCount = 0;
+    _hasPrevIntegRate = false;
+    _pendingDtS = 0.0f;
+    _slewRejects = 0;
+}
+
+void PanSensor::addCaptureDeltaDeg(float deltaDeg) {
+    if (!_captureHold || !_biasReady) {
+        return;
+    }
+    const float before = _panDeg;
+    _panDeg += deltaDeg;
+    clampIntegrator();
+    _heldDeltaDeg += _panDeg - before;
     _peaks.push(readPanDeg());
 }
 

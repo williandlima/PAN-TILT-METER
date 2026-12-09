@@ -1,6 +1,6 @@
 # Firmware — Inclinômetro ESP32
 
-**Versão atual: `1.7.0`** (`firmware/src/Config.h`, `FIRMWARE_VERSION`) —
+**Versão atual: `1.7.1`** (`firmware/src/Config.h`, `FIRMWARE_VERSION`) —
 exposta em runtime tanto por Modbus (input register `REG_FIRMWARE_VERSION`)
 quanto por BLE (characteristic `CHAR_FIRMWARE_VERSION_UUID`), como inteiro
 `major*10000 + minor*100 + patch` (`FIRMWARE_VERSION_CODE`; ex: `1.0.0` →
@@ -1445,6 +1445,44 @@ os apps encolhem o pedido automaticamente.
   caminho de medida exigiria transmitir uma segunda série contínua, o que não
   parece valer o custo de banda — o valor que importa para o laudo é o
   extremo.
+
+## Pan protegido durante a captura do Modo Vibração (v1.7.1)
+
+O pan falhou no teste prático no PTU com a 1.7.0. Revisão do código: o filtro
+interno do MPU6050 (DLPF) é um só para o chip inteiro, e a captura o abre (94
+Hz a 500/s, 184 Hz a 1000/s; os apps passaram a sugerir 500/s, onde antes
+era 50/s com 21 Hz). Durante a captura o pan contínuo seguia lendo os
+registradores a 100 Hz: a vibração do motor de passo do PTU, sem o filtro de
+21 Hz, rebatia para baixa frequência, disparava o modo tranco (amostra crua,
+saltos até 700°/s) e podia ensinar um bias errado. Simulado com o eixo parado
+e o motor vibrando a 137 Hz: o pan andava 0,10-0,14° numa captura de 10 s e
+continuava errado depois.
+
+Agora, durante a captura (`PanSensor::setCaptureHold`, chamado em
+`main.cpp`):
+
+- o pan não usa os registradores: integra a taxa de pan das PRÓPRIAS
+  amostras da FIFO (`addCaptureDeltaDeg`, até 1 kHz, sem rebatimento);
+- sem detector de tranco, sem janelas parado/movimento, sem aprender bias;
+- ao sair, se andou menos de `PAN_CAPTURE_STILL_DEG` (0,3°), o eixo estava
+  parado e o resíduo é descontado (o que o ZUPT faria); as janelas e os
+  históricos recomeçam limpos.
+
+Mesmo teste: 0,01° a 1000, 500 e 250/s. Fora da captura o pan é o da 1.6.34
+(simulações de pan, vaivém, tranco, regimes e soak iguais).
+
+Outros achados da revisão, corrigidos junto:
+
+- firmware não envia o canal do giro do tilt a quem não o assinou (Android):
+  um terço a menos de transferência;
+- Android: tempo limite da captura inclui a transferência (500/s × 20 s
+  estourava os 30 s fixos);
+- taxa real: o instante de cada esvaziamento da FIFO é tomado antes da
+  leitura (o primeiro, maior, atrasava a referência);
+- app desktop: banda do filtro calculada pela taxa nominal (100/s medidos
+  como 99,4 Hz mostravam 10 Hz em vez de 21); taxa de 10/s removida do
+  diálogo (filtro de 5 Hz com Nyquist de 5 Hz); falha ao ler a taxa real
+  pela USB não derruba mais a captura.
 
 ## Modo Vibração a 1000 amostras/s, com giroscópio no tilt (v1.7.0)
 

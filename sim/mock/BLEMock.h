@@ -11,7 +11,9 @@ class BLECharacteristic;
 class BLEServer;
 struct BLEUUID { std::string s; BLEUUID(const char *u) : s(u) {} };
 class BLEDescriptor { public: virtual ~BLEDescriptor() {} };
-class BLE2902 : public BLEDescriptor {};
+// CCCD: o teste decide se o app "assinou" (padrão: sim).
+inline bool g_cccdNotify = true;
+class BLE2902 : public BLEDescriptor { public: bool getNotifications() { return g_cccdNotify; } };
 class BLECharacteristicCallbacks { public: virtual ~BLECharacteristicCallbacks() {} virtual void onWrite(BLECharacteristic *) {} };
 class BLEServerCallbacks { public: virtual ~BLEServerCallbacks() {} virtual void onConnect(BLEServer *) {} virtual void onDisconnect(BLEServer *) {} };
 

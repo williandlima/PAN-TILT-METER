@@ -714,7 +714,9 @@ class ModbusAngleSource(IAngleDataSource):
                 hi, lo, repeated, _err, channels = self._transact(read_info)
                 if (hi << 16 | lo) > 0:
                     real_rate, measured = (hi << 16 | lo) / 1000.0, True
-            except _SlaveRejected:
+            except (_SlaveRejected, IOError):
+                # Firmware < 1.7.0, ou a leitura falhou: segue com a taxa
+                # pedida em vez de perder a captura inteira (revisão).
                 pass
             tilt_rate_supported = bool(channels & 0x04)
             t_start = capture_finished_at - sample_count / real_rate

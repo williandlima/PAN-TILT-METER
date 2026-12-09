@@ -36,8 +36,8 @@ constexpr float ACCEL_MAX_PLAUSIBLE_G = 2.0f;
 // (major*10000 + minor*100 + patch) para caber num único registrador
 // Modbus/characteristic BLE de 16 bits (ex: "1.0.0" -> 10000).
 // ============================================================================
-constexpr char FIRMWARE_VERSION[] = "1.7.0";
-constexpr uint16_t FIRMWARE_VERSION_CODE = 10700;
+constexpr char FIRMWARE_VERSION[] = "1.7.1";
+constexpr uint16_t FIRMWARE_VERSION_CODE = 10701;
 
 // Memória permanente (NVS) e watchdog — ver main.cpp.
 constexpr char NVS_NAMESPACE[] = "inclinometro";
@@ -383,6 +383,11 @@ constexpr uint16_t VIBRATION_MAX_RATE_HZ = 1000;
 // Sem nenhuma amostra nova na FIFO por este tempo, a captura é abortada com
 // erro (MPU6050 reiniciado no meio da captura volta com a FIFO desligada).
 constexpr uint32_t VIBRATION_STALL_TIMEOUT_US = 100000;
+
+// Pan durante a captura do Modo Vibração (1.7.1, ver PanSensor::
+// setCaptureHold): se andou menos que isto entre o início e o fim da
+// captura, o eixo estava parado e o acumulado é descontado.
+constexpr float PAN_CAPTURE_STILL_DEG = 0.3f;
 
 // ============================================================================
 // Eixo de azimute (pan) — medido pelo GIROSCÓPIO do MPU6050 (ver PanSensor.h).

@@ -30,7 +30,7 @@ LEGACY_MAX_RATE_HZ = 500
 LEGACY_MAX_SAMPLES = 6000
 # Taxas que o firmware 1.7.0 faz EXATAS (1000 / N amostras/s: o sensor
 # amostra a 1 kHz e a captura guarda 1 a cada N).
-RATE_CHOICES_HZ = (1000, 500, 250, 200, 100, 50, 25, 10)
+RATE_CHOICES_HZ = (1000, 500, 250, 200, 100, 50, 25)
 DEFAULT_RATE_HZ = 500
 DEFAULT_DURATION_S = 20
 

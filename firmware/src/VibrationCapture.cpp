@@ -53,6 +53,7 @@ bool VibrationCapture::start(uint16_t durationS, uint16_t rateHz) {
     _chipSamples = 0;
     _haveFirstDrain = false;
     _lastTilt = _lastPan = _lastTiltRate = 0;
+    _hasPrevPanRate = false;
     _error = Error::None;
     _rateMilliHz = nominalMilliHz();
     _startUs = micros();
@@ -100,7 +101,16 @@ void VibrationCapture::store(const Mpu6050::RawMotion &m) {
         bool rateOk;
         _sensor.vibrationSample(m.ax, m.ay, m.az, m.gx, m.gy, m.gz, angleDeg, tiltRateDps, rateOk);
         _lastTilt = toInt16(angleDeg * ANGLE_SCALE);
-        _lastPan = toInt16(_pan.vibrationRateDps(m.ax, m.ay, m.az, m.gx, m.gy, m.gz) * PAN_RATE_SCALE);
+        const float panRate = _pan.vibrationRateDps(m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
+        _lastPan = toInt16(panRate * PAN_RATE_SCALE);
+        // O pan da leitura contínua anda com ESTAS amostras durante a captura
+        // (ver PanSensor::setCaptureHold): trapézio, no período nominal.
+        const float dtS = static_cast<float>(_decimation) / Mpu6050::FIFO_SAMPLE_RATE_HZ;
+        if (_hasPrevPanRate) {
+            _pan.addCaptureDeltaDeg(0.5f * (_prevPanRate + panRate) * dtS);
+        }
+        _prevPanRate = panRate;
+        _hasPrevPanRate = true;
         // Sem eixo de tilt definido (vertical no eixo X) repete o anterior.
         if (rateOk) {
             _lastTiltRate = toInt16(tiltRateDps * PAN_RATE_SCALE);
@@ -125,6 +135,11 @@ void VibrationCapture::update() {
 
     // Esvazia a FIFO inteira (no máximo ~85 amostras, 85 ms a 1 kHz), em
     // pedaços. Basta o loop passar aqui a cada poucos ms.
+    // Instante da contagem: tomado ANTES de esvaziar, que é quando a FIFO
+    // tinha as amostras contadas. Tomado depois (como na 1.7.0), o primeiro
+    // esvaziamento — o maior, com o que acumulou desde startFifo — levava
+    // mais tempo que os outros e o atraso não se cancelava (revisão).
+    const uint32_t drainUs = micros();
     constexpr int kBatch = 16;
     Mpu6050::RawMotion batch[kBatch];
     bool gotAny = false;
@@ -158,10 +173,10 @@ void VibrationCapture::update() {
     if (gotAny) {
         if (!_haveFirstDrain) {
             _haveFirstDrain = true;
-            _firstDrainUs = now;
+            _firstDrainUs = drainUs;
             _firstDrainChip = _chipSamples;
         }
-        _lastDrainUs = now;
+        _lastDrainUs = drainUs;
         _lastDrainChip = _chipSamples;
         _lastDataUs = now;
     } else if (now - _lastDataUs > VIBRATION_STALL_TIMEOUT_US) {

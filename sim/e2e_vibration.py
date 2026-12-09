@@ -16,13 +16,19 @@ DATA_UUIDS = {"6e6e0006-3c17-4a2e-8f4b-1a2b3c4d5e6f", "6e6e0009-3c17-4a2e-8f4b-1
 class FakeBleakClient:
     """Imita a BleakClient: characteristic inexistente dá o mesmo erro do bleak."""
 
-    def __init__(self, exe, drop_rate=0.0, seed=1, mtu=23):
+    def __init__(self, exe, drop_rate=0.0, seed=1, mtu=23, extra_env=None):
         env = dict(os.environ, BLE_MTU=str(mtu))
+        env.pop("BLE_CCCD_OFF", None)
+        env.pop("PAN_STILL", None)
+        env.update(extra_env or {})
         self.p = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
         self.max_packet = 0
         self.callbacks, self.drop_rate, self.rng = {}, drop_rate, random.Random(seed)
         self.dropped = self.delivered = 0
         self.chars = set(self._cmd("LIST")[0].split()[1:])
+        if env.get("BLE_CCCD_OFF"):
+            # Como o Android 2.5.0: não assina o giro do tilt.
+            self.chars.discard("6e6e000e-3c17-4a2e-8f4b-1a2b3c4d5e6f")
 
     def _cmd(self, line, until=None):
         self.p.stdin.write(line + "\n"); self.p.stdin.flush()
@@ -66,8 +72,8 @@ class FakeBleakClient:
         self.p.stdin.write("QUIT\n"); self.p.stdin.flush(); self.p.wait()
 
 
-async def capture(exe, duration_s, rate_hz, drop_rate=0.0, mtu=23):
-    client = FakeBleakClient(exe, drop_rate, mtu=mtu)
+async def capture(exe, duration_s, rate_hz, drop_rate=0.0, mtu=23, extra_env=None):
+    client = FakeBleakClient(exe, drop_rate, mtu=mtu, extra_env=extra_env)
     client.run(2000)  # boot: ZUPT do pan estabelece o bias
     src = BleAngleSource("sim"); src._client = client
     result = {}
@@ -81,10 +87,22 @@ async def capture(exe, duration_s, rate_hz, drop_rate=0.0, mtu=23):
     def on_done(readings, err):
         result["readings"], result["err"] = readings, err
 
+    # Pan da leitura contínua antes e depois da captura: com o motor do PTU
+    # vibrando a 137 Hz e o filtro do sensor aberto durante a captura, o pan
+    # não pode andar (o movimento real de pan aqui é ±0,07° em torno de 0).
+    pan_char = "6e6e0008-3c17-4a2e-8f4b-1a2b3c4d5e6f"
+
+    async def read_pan():
+        raw = await client.read_gatt_char(pan_char)
+        return int.from_bytes(bytes(raw[:2]), "little", signed=True) / 100.0
+
+    result["pan_before"] = await read_pan()
     t0 = time.monotonic()
     pump_task = asyncio.create_task(pump())
     await src._run_vibration_capture_async(duration_s, rate_hz, lambda *a: None, on_done)
     stop.set(); await pump_task
+    client.run(5000)  # 5 s depois: janelas parado/movimento voltaram
+    result["pan_after"] = await read_pan()
     client.close()
     return result, client, time.monotonic() - t0
 
@@ -150,6 +168,26 @@ async def main():
     for rate, drop, mtu in ((1000, 0.0, 247), (1000, 0.05, 247), (1000, 0.30, 247), (1000, 0.05, 23), (300, 0.05, 185)):
         r, c, w = await capture(exe, DUR, rate, drop_rate=drop, mtu=mtu)
         ok &= report(f"{rate} amostras/s / {DUR} s, {drop:.0%} dos pacotes perdidos, MTU {mtu}", r, c, w, rate)
+    # Pan da leitura contínua com o eixo PARADO e o motor do PTU vibrando a
+    # 137 Hz (só aparece com o filtro do sensor aberto, isto é, durante a
+    # captura). Na 1.7.0 o pan andava durante a captura e seguia errado depois
+    # (teste no PTU); desde a 1.7.1 ele anda com as amostras da FIFO e o
+    # resíduo de um eixo parado é descontado (PanSensor::setCaptureHold).
+    print("\n=== pan da leitura contínua: eixo parado, motor do PTU vibrando durante a captura ===")
+    for rate in (1000, 500, 250):
+        r, c, w = await capture(exe, DUR, rate, mtu=247, extra_env={"PAN_STILL": "1"})
+        drift = abs(r["pan_after"] - r["pan_before"])
+        good = not r.get("err") and drift < 0.05
+        print(f"  {rate}/s: {r['pan_before']:+.2f}° antes, {r['pan_after']:+.2f}° 5 s depois  "
+              f"{'OK' if good else 'FALHOU'}" + (f"  ERRO: {r['err']}" if r.get("err") else ""))
+        ok &= good
+    # App que não assina o giro do tilt (Android 2.5.0): o firmware não manda
+    # esse canal, e a captura sai com tilt e pan.
+    r, c, w = await capture(exe, DUR, 1000, mtu=23, extra_env={"BLE_CCCD_OFF": "1"})
+    good = not r.get("err") and len(r["readings"]) == 10000
+    print(f"\n=== app sem o canal do giro do tilt: {'OK' if good else 'FALHOU'} "
+          f"({c.delivered} pacotes)" + (f" ERRO: {r['err']}" if r.get('err') else ""))
+    ok &= good
     print("\nVIBRAÇÃO BLE: TUDO OK" if ok else "\nVIBRAÇÃO BLE: HOUVE FALHA")
     sys.exit(0 if ok else 1)
 

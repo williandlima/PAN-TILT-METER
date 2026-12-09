@@ -398,7 +398,14 @@ class BleAngleDataSource(
         config[2] = (rateHz and 0xFF).toByte()
         config[3] = ((rateHz shr 8) and 0xFF).toByte()
 
-        val timeoutS = durationS + BleContract.VIBRATION_CAPTURE_TIMEOUT_MARGIN_S
+        // Tempo da transferência incluído (firmware 1.7.0+: até 10000 amostras
+        // por canal). Sem MTU negociado saem 8 amostras por pacote, tilt e
+        // pan, e cada notificação pode esperar um intervalo de conexão
+        // (~50 ms no pior caso): com a margem fixa de 30 s, uma captura de
+        // 500 Hz x 20 s estourava o tempo antes do "pronto" (revisão).
+        val samples = minOf(10000L, durationS.toLong() * rateHz.toLong())
+        val transferS = (2 * samples / 8) * 50L / 1000L
+        val timeoutS = durationS + BleContract.VIBRATION_CAPTURE_TIMEOUT_MARGIN_S + transferS
         val result = withTimeout(timeoutS * 1000L) {
             // Escreve a config sequencialmente, na mesma coroutine (contexto
             // estruturado) — só depois entra em espera pelas notificações.

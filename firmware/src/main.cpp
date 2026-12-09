@@ -95,6 +95,10 @@ void setup() {
 void loop() {
     mpu.maintain();        // reconfigura o sensor se ele reiniciou (ver Mpu6050.h)
     angleSensor.update();  // alimenta o filtro da leitura contínua (tilt)
+    // Durante a captura do Modo Vibração (filtro do sensor aberto) o pan anda
+    // com as amostras da FIFO, sem tranco/ZUPT/aprendizado de bias (ver
+    // PanSensor::setCaptureHold).
+    panSensor.setCaptureHold(vibrationCapture.status() == VibrationCapture::Status::Capturing);
     panSensor.update();    // integra o giro + ZUPT (pan)
     vibrationCapture.update();
     modbusSlave.update();

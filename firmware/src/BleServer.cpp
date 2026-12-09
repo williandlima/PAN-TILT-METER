@@ -16,6 +16,7 @@ BLECharacteristic *vibrationStatusChar = nullptr;
 BLECharacteristic *vibrationDataChar = nullptr;
 BLECharacteristic *vibrationPanDataChar = nullptr;
 BLECharacteristic *vibrationTiltRateDataChar = nullptr;
+BLE2902 *vibrationTiltRateCccd = nullptr;  // app assinou o giro do tilt?
 BLEServer *bleServerHandle = nullptr;  // para consultar o MTU negociado
 BLECharacteristic *peaksChar = nullptr;
 BLECharacteristic *panDiagnosticsChar = nullptr;
@@ -145,7 +146,8 @@ void BleServer::begin() {
 
     vibrationTiltRateDataChar =
         service->createCharacteristic(CHAR_VIBRATION_TILT_RATE_DATA_UUID, BLECharacteristic::PROPERTY_NOTIFY);
-    vibrationTiltRateDataChar->addDescriptor(new BLE2902());
+    vibrationTiltRateCccd = new BLE2902();
+    vibrationTiltRateDataChar->addDescriptor(vibrationTiltRateCccd);
 
     BLECharacteristic *vibrationResendChar =
         service->createCharacteristic(CHAR_VIBRATION_RESEND_UUID, BLECharacteristic::PROPERTY_WRITE);
@@ -350,6 +352,12 @@ void BleServer::updateVibrationNotify() {
     // antes dos dados, o app leria um resultado truncado. Tilt, pan e giro
     // do tilt, nessa ordem; o "pronto" só sai quando os três terminarem.
     uint16_t total = _vibration.sampleCount();
+    // App que não assinou o giro do tilt (Android 2.5.0, app anterior à
+    // 2.5.0): o canal não é enviado — era um terço da transferência jogado
+    // fora, e no Android sem MTU negociado isso estourava o tempo da captura.
+    if (vibrationTiltRateCccd != nullptr && !vibrationTiltRateCccd->getNotifications()) {
+        _vibrationTiltRateDataCursor = total;
+    }
     if (_vibrationDataCursor < total || _vibrationPanDataCursor < total || _vibrationTiltRateDataCursor < total) {
         if (now - _lastVibrationChunkMs < BLE_VIBRATION_CHUNK_INTERVAL_MS) {
             return;

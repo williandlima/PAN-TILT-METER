@@ -149,4 +149,7 @@ private:
     // Último valor guardado de cada canal: repetido no lugar de um quadro de
     // lixo da FIFO, para a série não ganhar um salto falso.
     int16_t _lastTilt = 0, _lastPan = 0, _lastTiltRate = 0;
+    // Trapézio da taxa de pan entregue ao PanSensor durante a captura.
+    float _prevPanRate = 0.0f;
+    bool _hasPrevPanRate = false;
 };
