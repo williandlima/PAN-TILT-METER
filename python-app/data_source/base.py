@@ -6,6 +6,7 @@ do app (UI, rastreamento de limites, histórico e relatório).
 """
 from __future__ import annotations
 
+import dataclasses
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Callable
@@ -82,6 +83,24 @@ class VibrationReadings(list):
     requested_rate_hz: float = 0.0    # o que foi pedido no diálogo
     repeated_samples: int = 0         # quadros de lixo substituídos pelo anterior
     firmware_rate_measured: bool = False
+
+
+def strip_pan(reading: AngleReading) -> AngleReading:
+    """A mesma leitura sem nada do azimute — usado pelo app só de
+    inclinação (app_version.TILT_ONLY): o firmware manda o pan, o app o
+    descarta na entrada, e todo o resto (tela, histórico, relatórios, CSV) já
+    trata pan `None` como "eixo não medido"."""
+    return dataclasses.replace(reading, pan_deg=None, pan_rate_dps=None, pan_min_deg=None, pan_max_deg=None)
+
+
+def strip_pan_capture(readings: list[AngleReading]) -> list[AngleReading]:
+    """`strip_pan` numa captura do Modo Vibração, mantendo os dados da
+    captura (taxa real, amostras repetidas) quando ela é uma VibrationReadings."""
+    out = VibrationReadings(strip_pan(r) for r in readings)
+    for attr in ("rate_hz", "requested_rate_hz", "repeated_samples", "firmware_rate_measured"):
+        if hasattr(readings, attr):
+            setattr(out, attr, getattr(readings, attr))
+    return out
 
 
 # Motivo do erro da captura (firmware >= 1.7.0: VibrationCapture::Error).

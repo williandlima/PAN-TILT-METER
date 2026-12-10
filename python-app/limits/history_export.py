@@ -7,6 +7,8 @@ ferramentas de análise (pandas `comment="#"`) ignoram.
 """
 from __future__ import annotations
 
+import app_version
+
 import csv
 import datetime as _dt
 from typing import TYPE_CHECKING
@@ -39,16 +41,20 @@ def export_session_csv(
         for e in events:
             f.write(f"# limite: {e.axis};{e.kind};{_num(e.value_deg)};{fmt(e.reading.timestamp)};{e.source}\n")
         w = csv.writer(f, delimiter=";")
-        w.writerow(["data_hora", "t_s", "inclinacao_graus", "azimute_graus"])
+        # App só de inclinação (app_version.TILT_ONLY): sem a coluna do azimute.
+        tilt_only = app_version.TILT_ONLY
+        w.writerow(["data_hora", "t_s", "inclinacao_graus"] + ([] if tilt_only else ["azimute_graus"]))
         t0 = session.started_at
         for r in readings:
             stamp = _dt.datetime.fromtimestamp(r.timestamp)
-            w.writerow([
+            row = [
                 stamp.strftime("%d/%m/%Y %H:%M:%S") + f",{stamp.microsecond // 1000:03d}",
                 _num(r.timestamp - t0, 3),
                 _num(r.angle_deg),
-                _num(r.pan_deg),
-            ])
+            ]
+            if not tilt_only:
+                row.append(_num(r.pan_deg))
+            w.writerow(row)
     return len(readings)
 
 
@@ -91,12 +97,15 @@ def export_vibration_csv(path: str, readings: list["AngleReading"], rate_hz: flo
         header = ["amostra", "t_s", "tilt_graus"]
         if gyro_tilt:
             header += ["tilt_acel_graus", "tilt_giro_graus_s"]
-        header += ["pan_taxa_graus_s", "pan_integrado_graus"]
+        tilt_only = app_version.TILT_ONLY  # app só de inclinação: sem as colunas do pan
+        if not tilt_only:
+            header += ["pan_taxa_graus_s", "pan_integrado_graus"]
         w.writerow(header)
         for i, r in enumerate(readings):
             row = [i, _num(r.timestamp - t0, 5), _num(r.angle_deg, 4 if gyro_tilt else 2)]
             if gyro_tilt:
                 row += [_num(r.tilt_accel_deg, 2), _num(r.tilt_rate_dps, 2)]
-            row += [_num(r.pan_rate_dps, 2), _num(integ[i], 4)]
+            if not tilt_only:
+                row += [_num(r.pan_rate_dps, 2), _num(integ[i], 4)]
             w.writerow(row)
     return len(readings)

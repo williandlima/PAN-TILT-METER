@@ -37,6 +37,9 @@
 #                      aquisição com tempo programado na janela REAL (offscreen)
 #   erros_test      -> app desktop: erro num clique vai para o log e uma
 #                      mensagem, sem fechar o programa (2.4.3)
+#   inclinacao_test -> app SÓ DE INCLINAÇÃO (INCLINOMETRO_MODELO=inclinacao):
+#                      sem pan na tela, histórico, relatórios e CSV; o de 2
+#                      eixos continua igual
 #   conexao_test    -> indicador de conexão da janela REAL: verde só com dados
 #                      chegando da fonte em execução (sem dados, erro, leitura
 #                      atrasada após Parar, fonte antiga após reiniciar)
@@ -87,6 +90,8 @@ echo
 python3 erros_test.py
 echo
 python3 conexao_test.py 2>/dev/null
+echo
+python3 inclinacao_test.py 2>/dev/null
 echo
 python3 ../python-app/tools/calibra_tilt.py --autoteste | tail -1
 python3 ../python-app/tools/calibra_pan.py --autoteste | tail -1

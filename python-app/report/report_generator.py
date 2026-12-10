@@ -5,6 +5,8 @@ dos mín/máx — ver `report.acquisition`), gráfico do ângulo ao longo do tem
 """
 from __future__ import annotations
 
+import app_version
+
 import datetime as _dt
 import io
 from typing import TYPE_CHECKING
@@ -236,7 +238,7 @@ def _acquisition_rows(acq: AcquisitionSummary, mode_label: str, versions: str = 
     pan_count = (
         str(acq.n_pan_readings) if acq.n_pan_readings else "0 (firmware sem eixo de azimute)"
     )
-    return [
+    rows = [
         ["Modo", mode_label],
         ["Versões (app / firmware)", versions],
         ["Início da aquisição", _fmt_dt(acq.started_at) if acq.started_at is not None else "-"],
@@ -251,6 +253,10 @@ def _acquisition_rows(acq: AcquisitionSummary, mode_label: str, versions: str = 
         ["Mín/máx de inclinação", _extremes_source_text(acq, TILT_AXIS)],
         ["Mín/máx de azimute", _extremes_source_text(acq, PAN_AXIS)],
     ]
+    if app_version.TILT_ONLY:
+        # App só de inclinação: o relatório não fala de azimute.
+        rows = [r for r in rows if "azimute" not in r[0].lower()]
+    return rows
 
 
 def _extremes_source_text(acq: AcquisitionSummary, axis: str) -> str:
@@ -325,21 +331,16 @@ def generate_report(
             return "-"
         return f"{low:.2f}°  /  {high:.2f}°"
 
+    tilt_only = app_version.TILT_ONLY
+    result_rows = [["Inclinação mín. / máx.", _fmt_range(angle_min, angle_max)]]
+    if not tilt_only:
+        result_rows.append([
+            "Azimute mín. / máx.",
+            _fmt_range(pan_min, pan_max) if pan_values else "não registrado (firmware sem eixo de azimute)",
+        ])
+    result_rows.append(["Duração da aquisição", format_duration(acq.duration_s)])
     story.append(Paragraph("Resultado", styles["Heading2"]))
-    story.append(
-        _summary_table(
-            [
-                ["Inclinação mín. / máx.", _fmt_range(angle_min, angle_max)],
-                [
-                    "Azimute mín. / máx.",
-                    _fmt_range(pan_min, pan_max)
-                    if pan_values
-                    else "não registrado (firmware sem eixo de azimute)",
-                ],
-                ["Duração da aquisição", format_duration(acq.duration_s)],
-            ]
-        )
-    )
+    story.append(_summary_table(result_rows))
     story.append(Spacer(1, 0.5 * cm))
 
     story.append(Paragraph("Aquisição dos dados", styles["Heading2"]))
@@ -367,7 +368,9 @@ def generate_report(
     )
     story.append(Spacer(1, 0.8 * cm))
 
-    if pan_values:
+    if tilt_only:
+        pass  # app só de inclinação: sem a seção do azimute
+    elif pan_values:
         story.append(
             KeepTogether(
                 [
@@ -385,7 +388,8 @@ def generate_report(
                 styles["Normal"],
             )
         )
-    story.append(Spacer(1, 0.8 * cm))
+    if not tilt_only:
+        story.append(Spacer(1, 0.8 * cm))
 
     story.append(Paragraph("Histórico de limites atingidos", styles["Heading2"]))
     if events:
@@ -549,15 +553,17 @@ def _append_vibration_axis_section(
     story.append(Paragraph(title, styles["Heading2"]))
     story.append(_vibration_table(_vibration_summary_rows(analysis.stats)))
     story.append(Spacer(1, 0.5 * cm))
-    story.append(Paragraph("Variação angular ao longo do tempo", styles["Heading3"]))
-    story.append(_build_vibration_time_chart_image(readings, analysis.axis))
+    # Título e gráfico juntos: sem isso o título ficava no pé de uma página
+    # e o gráfico na seguinte.
+    story.append(KeepTogether([
+        Paragraph("Variação angular ao longo do tempo", styles["Heading3"]),
+        _build_vibration_time_chart_image(readings, analysis.axis),
+    ]))
     story.append(Spacer(1, 0.5 * cm))
-    story.append(Paragraph("Espectro de frequência (FFT)", styles["Heading3"]))
-    story.append(
-        _build_vibration_spectrum_chart_image(
-            analysis.freqs, analysis.magnitudes, analysis.stats, analysis.axis
-        )
-    )
+    story.append(KeepTogether([
+        Paragraph("Espectro de frequência (FFT)", styles["Heading3"]),
+        _build_vibration_spectrum_chart_image(analysis.freqs, analysis.magnitudes, analysis.stats, analysis.axis),
+    ]))
 
 
 _VIBRATION_NOTES = (
@@ -635,6 +641,9 @@ def generate_vibration_report(
 
     _append_vibration_axis_section(story, styles, "Inclinação (tilt)", readings, tilt)
 
+    if app_version.TILT_ONLY:
+        doc.build(story)  # app só de inclinação: sem a página do azimute
+        return
     story.append(PageBreak())
     if pan is not None:
         _append_vibration_axis_section(story, styles, "Azimute (pan)", readings, pan)

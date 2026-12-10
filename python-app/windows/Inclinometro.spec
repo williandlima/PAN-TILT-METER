@@ -15,9 +15,24 @@ block_cipher = None
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(SPEC), ".."))
 
+# Modelo do app (ver APP_MODEL em app_version.py): o mesmo codigo gera o app
+# de 2 eixos (padrao) e o app SO DE INCLINACAO. Escolhido pela variavel de
+# ambiente INCLINOMETRO_MODELO na hora do build (build_exe.bat inclinacao) e
+# gravado num modulo que vai junto no executavel — assim o .exe instalado
+# nao depende de variavel nenhuma na maquina do usuario.
+_model = os.environ.get("INCLINOMETRO_MODELO", "2eixos").strip().lower()
+_tilt_only = _model == "inclinacao"
+_model_dir = os.path.join(project_root, "build", "app_model_" + ("inclinacao" if _tilt_only else "2eixos"))
+os.makedirs(_model_dir, exist_ok=True)
+with open(os.path.join(_model_dir, "app_model_build.py"), "w", encoding="utf-8") as fh:
+    fh.write('APP_MODEL = "%s"\n' % ("inclinacao" if _tilt_only else "2eixos"))
+APP_EXE = "InclinometroInclinacao" if _tilt_only else "Inclinometro2Eixos"
+APP_PRODUCT = "Inclinometro Inclinacao (Avibras Aeroco)" if _tilt_only else "Inclinometro 2 Eixos (Avibras Aeroco)"
+APP_DESCRIPTION = "Inclinometro - so inclinacao (tilt)" if _tilt_only else "Inclinometro 2 Eixos (pan-tilt meter)"
+
 a = Analysis(
     [os.path.join(project_root, "main.py")],
-    pathex=[project_root],
+    pathex=[project_root, _model_dir],
     binaries=[],
     datas=[
         (os.path.join(project_root, "assets"), "assets"),
@@ -25,6 +40,7 @@ a = Analysis(
     hiddenimports=[
         "bleak.backends.winrt",
         "pymodbus.client",
+        "app_model_build",
     ],
     hookspath=[],
     hooksconfig={},
@@ -44,12 +60,12 @@ version_info = VSVersionInfo(
     kids=[
         StringFileInfo([StringTable("041604B0", [
             StringStruct("CompanyName", "Avibras Aeroco"),
-            StringStruct("FileDescription", "Inclinometro 2 Eixos (pan-tilt meter)"),
+            StringStruct("FileDescription", APP_DESCRIPTION),
             StringStruct("FileVersion", _ver),
-            StringStruct("InternalName", "Inclinometro2Eixos"),
+            StringStruct("InternalName", APP_EXE),
             StringStruct("LegalCopyright", "Avibras Aeroco"),
-            StringStruct("OriginalFilename", "Inclinometro2Eixos.exe"),
-            StringStruct("ProductName", "Inclinometro 2 Eixos (Avibras Aeroco)"),
+            StringStruct("OriginalFilename", APP_EXE + ".exe"),
+            StringStruct("ProductName", APP_PRODUCT),
             StringStruct("ProductVersion", _ver),
         ])]),
         VarFileInfo([VarStruct("Translation", [0x0416, 1200])]),
@@ -63,7 +79,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="Inclinometro2Eixos",
+    name=APP_EXE,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -83,5 +99,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="Inclinometro2Eixos",
+    name=APP_EXE,
 )
