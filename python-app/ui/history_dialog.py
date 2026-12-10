@@ -7,6 +7,8 @@ nenhum caminho na tela para chegar até elas.
 """
 from __future__ import annotations
 
+import app_version
+
 import datetime as _dt
 from typing import Callable
 
@@ -55,6 +57,8 @@ class HistoryDialog(QDialog):
 
         self.table = QTableWidget(0, len(_COLUMNS))
         self.table.setHorizontalHeaderLabels(_COLUMNS)
+        if app_version.TILT_ONLY:  # app só de inclinação: sem a coluna do azimute
+            self.table.setColumnHidden(_COLUMNS.index("Azimute mín/máx"), True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)

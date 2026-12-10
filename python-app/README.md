@@ -5,6 +5,10 @@ ESP32 — inclinação (tilt) e azimute (pan) — via Modbus RTU (cabo USB diret
 ou Bluetooth Low Energy (BLE), com registro de limites (mínimo/máximo) por
 eixo e geração de relatório em PDF.
 
+Desde a 2.5.0 o mesmo código gera também o **app só de inclinação** (sem o
+azimute), com instalador próprio — ver
+[App só de inclinação](#app-só-de-inclinação-app-250).
+
 ## Instalação
 
 ```bash
@@ -66,6 +70,40 @@ botão **Calibrar**, disponível com a leitura em execução — em modo real (U
 ou BLE), envia um comando ao ESP32; em modo simulação, aplica um deslocamento
 equivalente aos dados sintéticos. É uma ação só de propósito: o firmware zera
 tilt e pan no mesmo comando.
+
+## App só de inclinação (app 2.5.0)
+
+O mesmo código gera **dois apps**, com instaladores separados que podem
+ficar instalados juntos:
+
+| | App de 2 eixos | App só de inclinação |
+|---|---|---|
+| Mede | inclinação (tilt) e azimute (pan) | só a inclinação (tilt), como no início do projeto |
+| Nome na janela | Inclinômetro Avibras Aeroco | Inclinômetro Avibras Aeroco — Inclinação |
+| Instalador | `Inclinometro-2Eixos-Setup-<versão>.exe` | `Inclinometro-Inclinacao-Setup-<versão>.exe` |
+| Executável / pasta | `Inclinometro2Eixos` | `InclinometroInclinacao` |
+| Histórico | `%LOCALAPPDATA%\Inclinometro2Eixos` | `%LOCALAPPDATA%\InclinometroInclinacao` |
+| Firmware | 1.7.1 | **o mesmo 1.7.1** (mesma placa) |
+
+No app só de inclinação o pan que o firmware manda é descartado na entrada
+(`strip_pan`, em `data_source/base.py`): não aparece na tela nem nas
+Configurações, não é gravado no histórico e não vai para nenhum relatório
+(PDF da aquisição, PDF do Modo Vibração) nem CSV. O Modo Vibração continua
+completo para a inclinação (até 1000 amostras/s, giroscópio + acelerômetro,
+picos e faixas).
+
+Como gerar/rodar cada um:
+
+- **instalador:** `windows\build_installer.bat` (2 eixos) ou
+  `windows\build_installer_inclinacao.bat` (só inclinação). No GitHub, aba
+  Actions → "Instalador Windows" → artifacts `Inclinometro-2Eixos-Setup` e
+  `Inclinometro-Inclinacao-Setup`;
+- **do código-fonte:** `python main.py` (2 eixos) ou
+  `python main.py --inclinacao` / `windows\run_inclinacao.bat`.
+
+O modelo vem de `APP_MODEL` em `app_version.py` (gravado no executável pelo
+`windows/Inclinometro.spec` a partir de `INCLINOMETRO_MODELO`). Teste:
+`sim/inclinacao_test.py`.
 
 ## Os dois eixos
 

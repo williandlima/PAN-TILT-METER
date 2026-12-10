@@ -173,6 +173,26 @@ Esse arquivo é o mais indicado para distribuir para os usuários finais do
 software (ex: equipe de chão de fábrica); as Opções 1 e 2 continuam úteis
 para desenvolvimento/testes.
 
+## App só de inclinação (2.5.0) — instalador próprio
+
+O código atual gera **dois instaladores**: o app de 2 eixos (inclinação e
+azimute) e o app **só de inclinação** (sem o azimute, como no início do
+projeto). Os dois usam o **mesmo firmware 1.7.1** e podem ficar instalados
+juntos — nome, pasta, executável, `AppId` e histórico são próprios.
+
+| | App de 2 eixos | App só de inclinação |
+|---|---|---|
+| Nome no Menu Iniciar | Inclinometro 2 Eixos (Avibras Aeroco) | Inclinometro Inclinacao (Avibras Aeroco) |
+| Pasta de instalação | `Arquivos de Programas\Inclinometro2Eixos` | `Arquivos de Programas\InclinometroInclinacao` |
+| Instalador | `Inclinometro-2Eixos-Setup-2.5.0.exe` | `Inclinometro-Inclinacao-Setup-2.5.0.exe` |
+| Gerar aqui | `windows\build_installer.bat` | `windows\build_installer_inclinacao.bat` |
+| Baixar do GitHub (Actions → "Instalador Windows") | artifact `Inclinometro-2Eixos-Setup` | artifact `Inclinometro-Inclinacao-Setup` |
+| Rodar do código-fonte | `windows\run.bat` | `windows\run_inclinacao.bat` |
+
+Este app só de inclinação NÃO é a "versão 1" abaixo: é o app atual (Modo
+Vibração a 1000 amostras/s, relatório de aquisição, histórico, CSV) sem o
+azimute.
+
 ## Instalar as duas versões lado a lado
 
 Dá para manter no mesmo computador a **versão 1** (mede só a inclinação) e a

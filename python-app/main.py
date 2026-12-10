@@ -9,6 +9,12 @@ import sys
 # importados de forma absoluta a partir desta pasta.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# `--inclinacao`: roda o app SÓ de inclinação a partir do código-fonte (ver
+# APP_MODEL em app_version.py). Precisa vir antes de qualquer import do app.
+if "--inclinacao" in sys.argv[1:]:
+    os.environ["INCLINOMETRO_MODELO"] = "inclinacao"
+    sys.argv = [a for a in sys.argv if a != "--inclinacao"]
+
 import datetime  # noqa: E402
 import faulthandler  # noqa: E402
 import threading  # noqa: E402
@@ -17,6 +23,7 @@ import traceback  # noqa: E402
 from PyQt5.QtCore import Qt  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
+from app_version import APP_VARIANT  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
 
 # Sem isso, num notebook com escala de tela >100% (muito comum em painéis
@@ -32,7 +39,7 @@ def _log_path() -> str:
     """Arquivo de erros do app, numa pasta do usuário que sempre aceita
     gravação (no app instalado, a pasta do programa não aceita)."""
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    folder = os.path.join(base, "Inclinometro-2Eixos")
+    folder = os.path.join(base, f"Inclinometro-{APP_VARIANT}")
     try:
         os.makedirs(folder, exist_ok=True)
     except OSError:

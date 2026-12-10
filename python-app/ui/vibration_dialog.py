@@ -2,6 +2,8 @@
 o resultado (estatísticas + opção de salvar relatório em PDF)."""
 from __future__ import annotations
 
+import app_version
+
 from typing import TYPE_CHECKING
 
 from PyQt5.QtCore import Qt
@@ -12,6 +14,7 @@ from PyQt5.QtWidgets import (
     QFormLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
 )
@@ -223,7 +226,7 @@ class VibrationResultDialog(QDialog):
         ]
         if pan_stats is not None:
             blocks.append(_format_axis_summary("Azimute (pan)", pan_stats))
-        else:
+        elif not app_version.TILT_ONLY:  # app só de inclinação: nem menciona o pan
             blocks.append(
                 "<b>Azimute (pan)</b><br>não capturado — firmware anterior à v1.3.0."
             )
@@ -232,8 +235,14 @@ class VibrationResultDialog(QDialog):
         label.setTextFormat(Qt.RichText)
         label.setWordWrap(True)
         label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        label.setMinimumWidth(620)
-        layout.addWidget(label)
+        label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        # Com picos, faixas e aceleração lateral (2.5.0) o texto ficou longo:
+        # dentro de uma área com rolagem, em vez de ser cortado embaixo.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(label)
+        scroll.setMinimumSize(720, 420)
+        layout.addWidget(scroll, 1)
 
         save_btn = QPushButton("Salvar relatório PDF...")
         save_btn.clicked.connect(self._on_save)
@@ -244,8 +253,9 @@ class VibrationResultDialog(QDialog):
         if on_save_csv is not None:
             csv_btn = QPushButton("Salvar CSV...")
             csv_btn.setToolTip(
-                "Amostras da captura em CSV para Excel: tilt (fusão e só acelerômetro), "
-                "velocidade do giro no tilt e no pan, e ângulo do pan."
+                "Amostras da captura em CSV para Excel: tilt (fusão e só acelerômetro) e "
+                "velocidade do giro no tilt."
+                + ("" if app_version.TILT_ONLY else " Também a velocidade e o ângulo do pan.")
             )
             csv_btn.clicked.connect(on_save_csv)
             layout.addWidget(csv_btn)

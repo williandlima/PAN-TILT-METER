@@ -4,8 +4,9 @@
 # abrir o VSCode para usar o software.
 #
 # Onde baixar: aba Actions do GitHub → "Instalador Windows" → execução mais
-# recente → seção Artifacts → "Inclinometro-2Eixos-Setup". Para gerar sob
-# demanda, use o botão "Run workflow" da mesma página.
+# recente → seção Artifacts → "Inclinometro-2Eixos-Setup" (app de 2 eixos) ou
+# "Inclinometro-Inclinacao-Setup" (app só de inclinação, 2.5.0+). Para gerar
+# sob demanda, use o botão "Run workflow" da mesma página.
 name: Instalador Windows
 
 on:
@@ -134,4 +135,69 @@ jobs:
         with:
           name: Inclinometro-2Eixos-Portatil
           path: python-app/dist/Inclinometro2Eixos/
+          retention-days: 90
+
+  # App SÓ DE INCLINAÇÃO (2.5.0+): o mesmo código, gerado com o modelo
+  # "inclinacao" (ver APP_MODEL em python-app/app_version.py). Instalador
+  # próprio (outro nome, pasta e AppId): pode ficar instalado junto com o de
+  # 2 eixos. Artifact: "Inclinometro-Inclinacao-Setup".
+  instalador-inclinacao:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Dependências do app e do PyInstaller
+        run: pip install -r python-app/requirements.txt -r python-app/windows/requirements-build.txt -c python-app/windows/constraints.txt
+
+      - name: Executável (PyInstaller, modelo inclinação)
+        working-directory: python-app
+        env:
+          INCLINOMETRO_MODELO: inclinacao
+        run: pyinstaller --noconfirm windows/Inclinometro.spec
+
+      - name: Confere que o executável abre e é o modelo só de inclinação
+        shell: pwsh
+        working-directory: python-app
+        run: |
+          $exe = "dist\InclinometroInclinacao\InclinometroInclinacao.exe"
+          if (-not (Test-Path $exe)) { throw "Executável não gerado" }
+          $mod = Get-ChildItem -Recurse "build" -Filter "app_model_build.py" | Where-Object { $_.DirectoryName -like "*inclinacao*" } | Select-Object -First 1
+          if (-not $mod -or (Get-Content $mod.FullName -Raw) -notmatch 'inclinacao') { throw "Modelo não gravado no build" }
+          $p = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { throw "O executável fechou sozinho (código $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "OK: o executável continuou aberto por 20 s"
+
+      - name: Inno Setup (modelo inclinação)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          & $iscc /DModelo=inclinacao python-app\windows\Inclinometro.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC falhou" }
+          $setup = Get-ChildItem python-app\windows\installer_output\Inclinometro-Inclinacao-Setup-*.exe
+          if (-not $setup) { throw "Instalador do modelo inclinação não gerado" }
+
+      - name: Instala em silêncio e confere que abre ao lado do de 2 eixos
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem python-app\windows\installer_output\Inclinometro-Inclinacao-Setup-*.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          $exe = Join-Path ${env:ProgramFiles} "InclinometroInclinacao\InclinometroInclinacao.exe"
+          if (-not (Test-Path $exe)) { $exe = Join-Path ${env:ProgramFiles(x86)} "InclinometroInclinacao\InclinometroInclinacao.exe" }
+          if (-not (Test-Path $exe)) { throw "Não instalado em InclinometroInclinacao" }
+          Write-Host "OK: instalado em $exe"
+
+      - name: Publica o instalador
+        uses: actions/upload-artifact@v4
+        with:
+          name: Inclinometro-Inclinacao-Setup
+          path: python-app/windows/installer_output/Inclinometro-Inclinacao-Setup-*.exe
           retention-days: 90

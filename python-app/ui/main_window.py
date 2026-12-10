@@ -24,8 +24,16 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+import app_version
 from app_version import APP_NAME, APP_VERSION
-from data_source.base import MIN_RECOMMENDED_FIRMWARE, AngleReading, IAngleDataSource, firmware_outdated
+from data_source.base import (
+    MIN_RECOMMENDED_FIRMWARE,
+    AngleReading,
+    IAngleDataSource,
+    firmware_outdated,
+    strip_pan,
+    strip_pan_capture,
+)
 from data_source.ble_source import BleAngleSource
 from data_source.modbus_source import ModbusAngleSource
 from data_source.simulated_source import SimulatedAngleSource
@@ -257,6 +265,10 @@ class MainWindow(QMainWindow):
         }
         axes_row.addWidget(self._axis_widgets[TILT_AXIS]["frame"], 1)
         axes_row.addWidget(self._axis_widgets[PAN_AXIS]["frame"], 1)
+        # App só de inclinação: o cartão do azimute existe (o resto da janela
+        # trata os dois eixos pelo mesmo caminho), mas nunca aparece.
+        if app_version.TILT_ONLY:
+            self._axis_widgets[PAN_AXIS]["frame"].setVisible(False)
         root.addLayout(axes_row, 1)
 
         root.addLayout(self._build_acquisition_row())
@@ -331,7 +343,10 @@ class MainWindow(QMainWindow):
     def _begin_acquisition(self) -> None:
         """Abre uma aquisição nova no histórico (é ela que vai para o PDF)."""
         self._history.start_session(
-            mode=self._settings.mode, planned_duration_s=self._planned_duration_s(), app_version=APP_VERSION
+            mode=self._settings.mode,
+            planned_duration_s=self._planned_duration_s(),
+            # Rastreabilidade: o relatório diz com qual dos dois apps foi feito.
+            app_version=APP_VERSION + (" (só inclinação)" if app_version.TILT_ONLY else ""),
         )
         if self._source is not None and self._settings.mode != "simulado":
             self._history.set_firmware_version(self._source.firmware_version)
@@ -548,7 +563,8 @@ class MainWindow(QMainWindow):
                     self._firmware_warned = True
                     self.statusBar().showMessage(
                         f"Firmware v{version} desatualizado: grave a versão {recommended} no ESP32 "
-                        f"(correções de leitura do pan e do Modo Vibração)."
+                        + ("(correções do Modo Vibração)." if app_version.TILT_ONLY
+                           else "(correções de leitura do pan e do Modo Vibração).")
                     )
         self.version_label.setText(f"{app}  ·  {firmware}")
         self.version_label.setStyleSheet(style)
@@ -932,6 +948,10 @@ class MainWindow(QMainWindow):
         source, reading = item
         if not self._is_current_source(source):
             return
+        if app_version.TILT_ONLY:
+            # O firmware manda o pan; o app só de inclinação o descarta aqui,
+            # antes do histórico — nada de azimute é gravado nem exibido.
+            reading = strip_pan(reading)
         self._last_reading_at = time.monotonic()
         if self._settings.mode in ("real", "ble"):
             if self._conn_status != "conectado":
@@ -947,7 +967,9 @@ class MainWindow(QMainWindow):
         self._history.add_reading(reading)
         self._acq_readings += 1
 
-        values = {TILT_AXIS: reading.angle_deg, PAN_AXIS: reading.pan_deg}
+        values = {TILT_AXIS: reading.angle_deg}
+        if not app_version.TILT_ONLY:
+            values[PAN_AXIS] = reading.pan_deg
         for axis, value in values.items():
             widgets = self._axis_widgets[axis]
             if value is None:
@@ -1067,6 +1089,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Modo Vibração", "Nenhuma amostra foi capturada.")
             return
 
+        if app_version.TILT_ONLY:
+            readings = strip_pan_capture(readings)
         # Taxa REAL da captura (medida pelo firmware >= 1.7.0), e não a pedida:
         # o firmware arredonda o pedido para 1000/N amostras/s e o relógio do
         # sensor erra ~1% — usar a pedida deslocaria o espectro inteiro.

@@ -2,6 +2,8 @@
 parâmetros de conexão de cada transporte."""
 from __future__ import annotations
 
+import app_version
+
 from dataclasses import dataclass
 
 from PyQt5.QtCore import QSettings, pyqtSignal
@@ -170,7 +172,8 @@ class SettingsDialog(QDialog):
         form.addRow(self.usb_slave_label, self.slave_spin)
         form.addRow(self.ble_row_label, ble_row)
         form.addRow("Resolução da inclinação:", self.tilt_resolution_combo)
-        form.addRow("Resolução do azimute:", self.pan_resolution_combo)
+        if not app_version.TILT_ONLY:  # app só de inclinação: sem azimute
+            form.addRow("Resolução do azimute:", self.pan_resolution_combo)
 
         # --- Histórico ---
         self.retention_combo = QComboBox()
@@ -256,7 +259,9 @@ class SettingsDialog(QDialog):
 
                     result = test_connection(address)
                 pan_text = (
-                    f", azimute {result.pan_deg:.2f}°"
+                    ""
+                    if app_version.TILT_ONLY
+                    else f", azimute {result.pan_deg:.2f}°"
                     if result.pan_deg is not None
                     else ", sem eixo de azimute"
                 )

@@ -16,21 +16,44 @@
 ;
 ; Manter em sincronia com python-app\app_version.py (mesmos nome e versao).
 
-#define MyAppName "Inclinometro 2 Eixos (Avibras Aeroco)"
+; Modelo (ver APP_MODEL em python-app\app_version.py): sem nada, gera o
+; instalador do app de 2 eixos; com  ISCC /DModelo=inclinacao Inclinometro.iss
+; (build_installer_inclinacao.bat), o do app SO DE INCLINACAO - nome, pasta,
+; executavel e AppId proprios, para os dois poderem ficar instalados juntos.
+#ifndef Modelo
+  #define Modelo "2eixos"
+#endif
+
+#if Modelo == "inclinacao"
+  #define MyAppName "Inclinometro Inclinacao (Avibras Aeroco)"
+  #define MyAppExeName "InclinometroInclinacao.exe"
+  #define MyAppDir "InclinometroInclinacao"
+  #define MyAppSetupName "Inclinometro-Inclinacao-Setup-"
+#else
+  #define MyAppName "Inclinometro 2 Eixos (Avibras Aeroco)"
+  #define MyAppExeName "Inclinometro2Eixos.exe"
+  #define MyAppDir "Inclinometro2Eixos"
+  #define MyAppSetupName "Inclinometro-2Eixos-Setup-"
+#endif
 #define MyAppVersion "2.5.0"
 #define MyAppPublisher "Avibras Aeroco"
-#define MyAppExeName "Inclinometro2Eixos.exe"
 
 [Setup]
+#if Modelo == "inclinacao"
+; GUID do app SO DE INCLINACAO da 2.5.0+: diferente do de 2 eixos e do da
+; versao 1 antiga (branch v1-inclinacao).
+AppId={{AF80014B-95E1-41EB-A316-38627BF73EC5}
+#else
 AppId={{3F7A2C5D-8E14-4D6B-A2F9-5C7B1E0A9D34}
+#endif
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={autopf}\Inclinometro2Eixos
+DefaultDirName={autopf}\{#MyAppDir}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=installer_output
-OutputBaseFilename=Inclinometro-2Eixos-Setup-{#MyAppVersion}
+OutputBaseFilename={#MyAppSetupName}{#MyAppVersion}
 Compression=lzma
 SolidCompression=yes
 SetupIconFile=..\assets\logo.ico
@@ -45,7 +68,7 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 Name: "desktopicon"; Description: "Criar atalho na Area de Trabalho"; GroupDescription: "Atalhos adicionais:"
 
 [Files]
-Source: "..\dist\Inclinometro2Eixos\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\{#MyAppDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
